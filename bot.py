@@ -610,11 +610,25 @@ def save_env(**values):
     os.environ.update(values)
 
 
+def ask_key(prompt, read):
+    """Hỏi lại đến khi nhận đủ 64 ký tự, vì Ctrl+V trong cửa sổ cmd có thể không dán được gì."""
+    while True:
+        # Ctrl+V ở ô nhập ẩn có thể chỉ gửi một ký tự điều khiển, nên bỏ mọi ký tự lạ.
+        value = "".join(ch for ch in read(prompt) if ch.isascii() and ch.isalnum())
+        if len(value) == 64:
+            print("   Đã nhận đủ 64 ký tự.")
+            return value
+        print(f"   Nhận được {len(value)} ký tự, cần 64. Bấm nút Copy trên Binance rồi dán lại"
+              " bằng CHUỘT PHẢI.")
+
+
 def run_demo(cfg):
     print("1. Đăng nhập Binance, mở https://demo.binance.com, vào API Management và tạo API key.\n"
           "   Chỉ dùng key của trang Demo. KHÔNG dán key tài khoản thật vào đây.")
-    key = input("2. Dán API key: ").strip()
-    secret = getpass("3. Dán Secret key (sẽ không hiện ra màn hình) rồi Enter: ").strip()
+    key = ask_key("2. Dán API key bằng chuột phải: ", input)
+    secret = ask_key("3. Dán Secret key bằng chuột phải (sẽ không hiện ra màn hình) rồi Enter: ", getpass)
+    if key == secret:
+        sys.exit("Bạn vừa dán cùng một key hai lần. Chạy lại và dán Secret key ở bước 3.")
     ok = []
     for name, market in (("Futures", Futures(key, secret, FUTURES)), ("Spot", Spot(key, secret, SPOT))):
         try:
