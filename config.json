@@ -1,0 +1,39 @@
+{
+  "symbols": ["BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT"],
+  "poll_seconds": 15,
+  "cooldown_minutes": 30,
+  "alerts": [
+    {"minutes": 5, "percent": 1.5},
+    {"minutes": 60, "percent": 3},
+    {"minutes": 1440, "percent": 7}
+  ],
+  "signal": {
+    "capital_usdt": 1000,
+    "risk_percent": 1,
+    "max_position_percent": 25,
+    "reward_ratio": 1.5,
+    "main_days": 7,
+    "horizons": [1, 7, 30]
+  },
+  "social": {
+    "telegram_every_seconds": 15,
+    "rss_every_seconds": 60,
+    "feeds": [
+      {"name": "Watcher Guru", "telegram": "WatcherGuru",
+       "only_if_mentions": ["Trump", "Musk", "Elon", "CZ", "Changpeng Zhao", "Richard Teng", "Yi He", "Powell", "Warsh"]},
+      {"name": "BWEnews", "telegram": "BWEnews",
+       "only_if_mentions": ["Trump", "Musk", "Elon", "CZ", "Changpeng Zhao", "Richard Teng", "Yi He", "Powell", "Warsh"]},
+      {"name": "Trump (Truth Social)", "url": "https://trumpstruth.org/feed"},
+      {"name": "Cointelegraph", "url": "https://cointelegraph.com/rss",
+       "only_if_mentions": ["Trump", "Musk", "Elon", "CZ", "Changpeng Zhao", "Richard Teng", "Yi He", "Powell", "Warsh"]}
+    ]
+  },
+  "analysis": {
+    "interval": "1h",
+    "candles": 6000,
+    "train": 500,
+    "horizon": 24,
+    "touch_pct": 3,
+    "every_hours": 12
+  }
+}

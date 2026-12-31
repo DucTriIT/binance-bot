@@ -1,0 +1,113 @@
+# Bot báo giá và phân tích chu kỳ Binance
+
+Bot chỉ đọc giá công khai. Không cần API key Binance và không đặt lệnh.
+
+## Chạy
+
+Cần Python 3.9 trở lên. Mở terminal trong folder này:
+
+```
+python -m pip install -r requirements.txt
+python bot.py signal
+python bot.py posts
+python bot.py analyze
+python bot.py compare
+python bot.py watch
+```
+
+`signal` cho một kết luận MUA / BÁN / CHỜ. `analyze` phân tích chu kỳ một lần. `compare` so sánh 9 thuật toán. `watch` theo dõi liên tục, bấm Ctrl+C để dừng. Máy phải bật và có mạng.
+
+## Nhận tin trên điện thoại qua Telegram
+
+Chạy `python bot.py setup` và làm theo 3 bước trên màn hình. Sau đó chạy `python bot.py watch`, mọi cảnh báo và kết luận sẽ gửi về Telegram. Token nằm trong file `.env`, không gửi file này cho ai.
+
+## Chỉnh config.json
+
+| Mục | Ý nghĩa |
+|---|---|
+| `symbols` | Các cặp cần theo dõi |
+| `alerts` | Báo khi giá đổi `percent` % trong `minutes` phút |
+| `cooldown_minutes` | Thời gian chờ trước khi báo lại cùng một loại cảnh báo |
+| `interval`, `candles` | Loại nến và số nến lịch sử dùng để phân tích |
+| `train` | Số nến dùng để tìm chu kỳ ở mỗi lần kiểm tra |
+| `horizon` | Dự báo bao nhiêu nến tới |
+| `touch_pct` | Mức % dùng để tính xác suất giá chạm tới |
+| `every_hours` | `watch` gửi lại kết luận sau mỗi bao nhiêu giờ, 0 là tắt |
+
+## Cách đọc kết quả
+
+- **Chu kỳ mạnh nhất, p**: tìm bằng biến đổi Fourier trên lợi suất log. Dữ liệu ngẫu nhiên cũng luôn có một chu kỳ "mạnh nhất". p là xác suất dữ liệu không có chu kỳ vẫn cho đỉnh cao như vậy. p nhỏ hơn 0.05 mới đáng chú ý.
+- **Kiểm tra quá khứ**: ở mỗi thời điểm, bot chỉ dùng dữ liệu trước đó để đoán đoạn sau, rồi đếm số lần đúng. Khoảng 50% là như tung đồng xu.
+- **P(giá tăng)**: tỷ lệ giá thật sự tăng trong những lần chu kỳ báo giống hiện tại. Khoảng 95% còn chứa mức nền nghĩa là tín hiệu chưa thêm thông tin.
+- **Vùng giá 90%, P(chạm)**: mô phỏng 5.000 đường giá từ biến động lịch sử, giả định không có xu hướng. P(chạm) tính theo giá đóng nến nên thường thấp hơn thực tế một chút.
+- **Dòng =>**: chỉ báo có dấu hiệu khi cả hai kiểm định đều có p nhỏ hơn 0.05 và đoán đúng trên 50%.
+
+## Đọc kết luận signal
+
+- **Xác suất** lấy từ lịch sử: trong những ngày có tổng phiếu gần giống hôm nay (lệch tối đa 1), bao nhiêu lần giá tăng sau N ngày. Ít mẫu thì xác suất bị kéo về 50%.
+- **MUA** khi xác suất tăng từ 55%, **BÁN** khi từ 45% trở xuống, còn lại là **CHỜ**.
+- Kết luận dành cho **spot**, không phải futures. Nếu giá hiện tại đã đi quá 1/4 khoảng cắt lỗ so với giá đóng nến, bot chuyển MUA thành CHỜ.
+- **NGHIÊNG** nghĩa là cách đoán này chưa chứng minh được là tốt hơn mức nền trên dữ liệu quá khứ.
+- **Mức nền** là tỷ lệ tăng của mọi ngày, không xét phiếu. Xác suất gần mức nền nghĩa là các phiếu gần như không thêm thông tin.
+- Tín hiệu dùng nến ngày nên chỉ đổi tối đa một lần mỗi ngày.
+
+- **Cắt lỗ** cách giá vào 2N (N là biên độ dao động trung bình 20 ngày, theo quy tắc Turtle). **Chốt lời** xa gấp 1,5 lần cắt lỗ.
+- **Kỳ vọng** tính từ các lần tương tự trong quá khứ, đã trừ phí. Nếu bằng 0 hoặc âm, bot chuyển MUA thành CHỜ.
+- **Mua tối đa** tính sao cho chạm cắt lỗ thì mất khoảng 1% vốn cộng phí, và không quá 25% vốn cho một coin.
+
+Đổi vốn và mức rủi ro trong mục `signal` của config.json:
+
+| Mục | Ý nghĩa |
+|---|---|
+| `capital_usdt` | Tổng vốn của bạn |
+| `risk_percent` | % vốn chấp nhận mất mỗi lệnh |
+| `max_position_percent` | % vốn tối đa cho một coin |
+| `reward_ratio` | Chốt lời xa gấp mấy lần cắt lỗ |
+| `main_days`, `horizons` | Tầm nhìn chính và các tầm nhìn phụ, tính bằng ngày |
+
+### Quy tắc để không cháy tài khoản
+
+1. Chỉ spot. Không futures, không margin, không vay.
+2. Đặt lệnh OCO trên Binance ngay sau khi mua, để cắt lỗ và chốt lời nằm sẵn trên sàn.
+3. Không dời cắt lỗ xuống, không mua thêm khi đang lỗ.
+4. Tổng lỗ trong tháng tới 6% vốn thì nghỉ đến tháng sau.
+
+Cắt lỗ không đảm bảo tuyệt đối: giá sập nhanh có thể khớp thấp hơn hoặc không khớp nếu dùng stop-limit, và các coin thường giảm cùng lúc.
+
+## Người có ảnh hưởng
+
+Tất cả nguồn đều miễn phí, không cần tài khoản:
+
+| Nguồn | Đọc lại mỗi | Nội dung |
+|---|---|---|
+| Kênh Telegram Watcher Guru, BWEnews | 15 giây | Tin nhanh có nhắc Trump, Musk, CZ, Richard Teng, Yi He... |
+| Truth Social của Trump, qua trumpstruth.org | 60 giây | Bài gốc của Trump |
+| Cointelegraph | 60 giây | Tin có nhắc tên họ |
+
+Tốc độ thật còn phụ thuộc kênh đăng lại nhanh hay chậm, và không phải bài nào trên X cũng được đăng lại. Thêm kênh công khai khác trong `social.feeds` của config.json: `{"name": "Tên", "telegram": "ten_kenh"}`.
+
+- `watch` báo khi có bài mới, rồi báo phản ứng giá sau khoảng 15 phút.
+- `posts` liệt kê bài gần đây và thống kê phản ứng giá theo từng người. Dữ liệu dồn dần trong `posts.jsonl`.
+- **z** là mức giá đổi so với dao động thường của coin. Từ 3 trở lên là bất thường.
+- Trong `signal`, bài đăng chỉ có thể chuyển MUA/BÁN thành CHỜ: khi bài vừa ra chưa đo được, khi giá giật mạnh ngược hướng, hoặc khi đang giật mạnh trong 60 phút đầu. Nó không làm tăng xác suất.
+- Bot không tự hiểu bài khen hay chê, và giá đổi sau bài đăng có thể do nguyên nhân khác.
+- Bài mời gửi coin để nhận lại gấp đôi luôn là lừa đảo, kể cả khi đăng từ tài khoản thật.
+
+## Đọc bảng compare
+
+Mỗi thuật toán chỉ mua rồi bán (không bán khống, không đòn bẩy) trên nến ngày, dùng tham số kinh điển.
+
+- **Lãi/năm, Sụt max**: sau phí. Luôn so với dòng "Mua rồi giữ".
+- **Giữ**: tỷ lệ thời gian nắm coin.
+- **p**: xác suất một nhóm 9 thuật toán chọn thời điểm bừa cho kết quả tốt bằng vậy. Đã bù cho việc thử 9 cái cùng lúc trên một cặp, nhưng chưa bù cho việc thử nhiều cặp.
+- **ĐẠT**: p nhỏ hơn 0.05, có lãi sau phí, và chọn thời điểm tốt ở cả nửa đầu lẫn nửa sau dữ liệu. Đáng tin hơn khi đạt ở nhiều cặp.
+- **Hiện tại**: trạng thái của thuật toán, không phải lời khuyên mua bán.
+
+Muốn đổi phí, thêm vào config.json: `"compare": {"days": 5000, "cost_percent": 0.15}`
+
+## Giới hạn
+
+- Phân tích nhiều cặp nhiều lần thì thỉnh thoảng sẽ có tín hiệu "đẹp" do may mắn.
+- Chưa tính phí giao dịch và trượt giá.
+- Mô hình không biết tin tức, và quy luật cũ có thể ngừng đúng bất cứ lúc nào.
+- Đây là công cụ thống kê, không phải lời khuyên đầu tư.

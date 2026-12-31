@@ -1,0 +1,9 @@
+# Bí mật và dữ liệu riêng, không đưa lên git
+.env
+.env.*
+posts.jsonl
+
+__pycache__/
+*.pyc
+.venv/
+venv/
