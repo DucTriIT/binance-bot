@@ -1,8 +1,10 @@
-"""Bot báo biến động giá Binance và phân tích chu kỳ. Chỉ đọc giá, không đặt lệnh.
+"""Bot tín hiệu Binance: spot dài hạn, futures ngắn hạn. Chỉ đặt lệnh trên tài khoản DEMO.
 
   python bot.py setup     kết nối Telegram để nhận tin trên điện thoại
+  python bot.py demo      nhập API key tài khoản Demo (tiền ảo) để bật nút đặt lệnh
   python bot.py signal    KẾT LUẬN mua/bán/chờ cho hiện tại, kèm xác suất
   python bot.py posts     bài đăng gần đây của người ảnh hưởng và phản ứng giá
+  python bot.py review    báo cáo đánh giá 30 ngày và xuất file số liệu
   python bot.py analyze   phân tích một lần
   python bot.py compare   so sánh 9 thuật toán trên nến ngày
   python bot.py watch     tự động theo dõi, có tín hiệu mới là báo ngay
@@ -12,14 +14,17 @@ import os
 import sys
 import time
 from collections import deque
+from getpass import getpass
 from pathlib import Path
 
 import requests
 
 from cycles import analyze
+from journal import Journal
 from signals import signal
 from social import Social, adjust, reaction
 from strategies import compare
+from trader import Desk, Futures, Spot, TradeError
 
 HERE = Path(__file__).parent
 # Máy chủ dữ liệu công khai của Binance, không cần API key.
@@ -60,30 +65,60 @@ def closed_candles(symbol, interval, count):
     return [(k[6], float(k[4])) for k in raw_candles(symbol, interval, count)]
 
 
-def trade_button(symbol):
-    """Nút Telegram mở trang giao dịch spot của coin trên Binance."""
+SPOT = {"horizons": [7, 30], "main_days": 30, "capital_usdt": 1000, "risk_percent": 1,
+        "max_position_percent": 25, "reward_ratio": 2, "cost_percent": 0.15}
+FUTURES = {"interval": "4h", "candles": 9000, "horizons": [1, 6, 18], "main_bars": 6,
+           "risk_percent": 1, "max_leverage": 3, "max_margin_percent": 25, "max_open": 3,
+           "reward_ratio": 1.5, "cost_percent": 0.1}
+
+
+def trade_link(symbol, mode):
+    """Nút mở trang giao dịch thật của coin trên Binance."""
     quote = next((q for q in ("FDUSD", "USDT", "USDC") if symbol.endswith(q)), None)
     if quote is None:
-        return {}
-    pair = f"{symbol[:-len(quote)]}_{quote}"
-    url = f"https://www.binance.com/en/trade/{pair}?type=spot"
-    return {"reply_markup": {"inline_keyboard": [[{"text": f"Mở {pair} trên Binance", "url": url}]]}}
+        return []
+    if mode == "FUTURES":
+        url = f"https://www.binance.com/en/futures/{symbol}"
+    else:
+        url = f"https://www.binance.com/en/trade/{symbol[:-len(quote)]}_{quote}?type=spot"
+    return [{"text": f"Mở {symbol} {mode} trên Binance", "url": url}]
 
 
-def notify(text, symbol=None):
+JOURNAL = None  # được mở trong main()
+
+
+def notify(text, keyboard=()):
+    """keyboard: danh sách các hàng nút theo định dạng của Telegram."""
+    if JOURNAL:
+        JOURNAL.event("tin nhắn", text)
     print(f"[{time.strftime('%d/%m %H:%M:%S')}] {text}\n", flush=True)
     token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if token and chat:
+        body = {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}
+        if keyboard:
+            body["reply_markup"] = {"inline_keyboard": [row for row in keyboard if row]}
         try:
-            res = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
-                                json={"chat_id": chat, "text": text[:4000],
-                                      "disable_web_page_preview": True,
-                                      **(trade_button(symbol) if symbol else {})}, timeout=10)
+            res = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=10)
             if not res.ok:
                 print(f"Telegram từ chối tin nhắn (mã {res.status_code})")
         except requests.RequestException as e:
             # Không in nội dung lỗi vì URL chứa token.
             print(f"Không gửi được Telegram: {type(e).__name__}")
+
+
+def notify_long(text):
+    """Chia tin dài thành nhiều tin, vì Telegram giới hạn khoảng 4.000 ký tự."""
+    part = ""
+    for line in text.split("\n"):
+        if len(part) + len(line) > 3500:
+            notify(part)
+            part = ""
+        part += line + "\n"
+    notify(part)
+
+
+def say(text, buttons):
+    notify(text, [[{"text": label, "callback_data": data} for label, data in buttons]])
 
 
 def money(v):
@@ -172,13 +207,14 @@ def describe(post, r):
     return f"  {when} {post['author']}: {moved}\n    \"{short(post['text'])}\"\n    {post['url']}"
 
 
-def too_late(a, live):
+def too_late(a, live, short):
     """Lý do không vào lệnh nếu giá hiện tại đã rời xa giá tính tín hiệu, hoặc None."""
-    if a["action"] != "MUA":
+    if a["action"] == "CHỜ" or (a["action"] == "BÁN" and not short):
         return None
     plan, gap = a["plan"], live / a["price"] - 1
-    if live <= plan["stop"]:
-        return "giá hiện tại đã thủng mức cắt lỗ"
+    side = 1 if a["action"] == "MUA" else -1
+    if (live - plan["stop"]) * side <= 0:
+        return "giá hiện tại đã vượt mức cắt lỗ"
     if abs(gap) > plan["risk"] / 4:
         return f"giá đã đi {gap:+.1%} so với lúc có tín hiệu, tỷ lệ lời/lỗ không còn đúng"
     return None
@@ -226,7 +262,7 @@ def signal_report(symbol, a, closed_at, c, events, live):
     else:
         head, trust = "NGHIÊNG " + action, "THẤP, chưa chứng minh được là hơn may mắn"
     lines = [
-        f"===== {symbol} SPOT  {money(live)} =====",
+        f"===== {symbol} SPOT (dài hạn)  {money(live)} =====",
         f"KẾT LUẬN: {head}",
         f"Tầm nhìn: {m['days']} ngày tới, tính từ nến ngày đóng lúc {closed_at}",
         f"Xác suất: TĂNG {m['p']:.0%} / GIẢM {1 - m['p']:.0%}"
@@ -273,44 +309,153 @@ def signal_report(symbol, a, closed_at, c, events, live):
     return "\n".join(lines)
 
 
-def evaluate(symbol, cfg, social):
-    """(kết luận ngắn, báo cáo đầy đủ) cho một coin tại thời điểm hiện tại."""
-    c = {"horizons": [1, 7, 30], "main_days": 7, "capital_usdt": 1000, "risk_percent": 1,
-         "max_position_percent": 25, "reward_ratio": 1.5, "cost_percent": 0.15,
-         **cfg.get("signal", {})}
-    k = raw_candles(symbol, "1d", 5000)
-    a = signal(*[[float(row[i]) for row in k] for i in (2, 3, 4)],
-               horizons=c["horizons"], main=c["main_days"],
-               reward=c["reward_ratio"], cost=c["cost_percent"] / 100)
-    events = influence(social, symbol)
-    live = float(get("/api/v3/ticker/price", symbol=symbol)["price"])
-    action, why = adjust(a["action"], events, time.time())
-    late = too_late(a, live)
-    if late:
-        action, why = "CHỜ", late
-    if why:
-        a.update(action=action, why=f"kỹ thuật báo {a['action']} nhưng {why}")
-    closed_at = time.strftime("%H:%M %d/%m/%Y", time.localtime(k[-1][6] / 1000))
-    weak = a["action"] != "CHỜ" and not a["main"]["proven"]
-    verdict = ("NGHIÊNG " if weak else "") + a["action"]
-    return verdict, signal_report(symbol, a, closed_at, c, events, live)
+def futures_report(symbol, a, closed_at, hours, events, live):
+    m, plan = a["main"], a["plan"]
+    names = {"MUA": "LONG (đánh lên)", "BÁN": "SHORT (đánh xuống)", "CHỜ": "CHỜ, không vào lệnh"}
+    waiting = a["action"] == "CHỜ"
+    if waiting:
+        trust = f"Lý do: {a['why']}"
+    elif m["proven"]:
+        trust = "Độ tin cậy: khá, cách đoán này từng hơn mức nền"
+    else:
+        trust = "Độ tin cậy: THẤP, chưa chứng minh được là hơn may mắn"
+    lines = [f"===== {symbol} FUTURES (ngắn hạn)  {money(live)} =====",
+             f"KẾT LUẬN: {'' if waiting or m['proven'] else 'NGHIÊNG '}{names[a['action']]}",
+             f"Tầm nhìn: {m['days'] * hours:g} giờ tới, tính từ nến đóng lúc {closed_at}",
+             f"Xác suất: TĂNG {m['p']:.0%} / GIẢM {1 - m['p']:.0%}"
+             f" (sai số: tăng {m['lo']:.0%}-{m['hi']:.0%})", trust]
+    if not waiting:
+        up = 1 if a["action"] == "MUA" else -1
+        lines += [f"  Giá vào:   {money(a['price'])} (hiện tại {money(live)})",
+                  f"  CẮT LỖ:    {money(plan['stop'])} ({-up * plan['risk']:+.1%})",
+                  f"  CHỐT LỜI:  {money(plan['target'])} ({up * plan['risk'] * plan['reward']:+.1%})",
+                  f"  Hết hạn:   sau {m['days'] * hours:g} giờ chưa chạm mức nào thì đóng lệnh",
+                  f"  Quá khứ tương tự: chốt lời trước {plan['p_target']:.0%},"
+                  f" cắt lỗ trước {plan['p_stop']:.0%}. Kỳ vọng sau phí {plan['ev']:+.2f}R",
+                  "  Khối lượng và đòn bẩy được tính theo số dư khi bạn bấm nút."]
+    lines.append(f"Phiếu kỹ thuật: tổng {a['score']:+d} trên {len(a['votes'])} quy tắc")
+    if events:
+        lines.append("Người ảnh hưởng, 24 giờ qua:")
+        lines += [describe(p, r) for p, r in events[:2]]
+    return "\n".join(lines)
 
 
-def evaluate_all(cfg, social):
-    results = {}
-    for s in cfg["symbols"]:
-        try:
-            results[s] = evaluate(s, cfg, social)
-        except (requests.RequestException, ValueError) as e:
-            print(f"{s}: không kết luận được: {e}")
-    return results
+class Analyst:
+    """Tính kết luận, chỉ tải và tính lại phần nến khi có nến mới đóng."""
+
+    def __init__(self, cfg, social, desk=None):
+        self.cfg, self.social, self.desk, self.cache = cfg, social, desk, {}
+        self.spot = {**SPOT, **cfg.get("signal", {})}
+        self.futures = {**FUTURES, **cfg.get("futures", {})}
+
+    def base(self, symbol, mode):
+        kept = self.cache.get((symbol, mode))
+        if kept and time.time() < kept[2]:
+            return kept
+        if mode == "SPOT":
+            c, interval, count, main = self.spot, "1d", 5000, self.spot["main_days"]
+        else:
+            c = self.futures
+            interval, count, main = c["interval"], c["candles"], c["main_bars"]
+        k = raw_candles(symbol, interval, count)
+        a = signal(*[[float(row[i]) for row in k] for i in (2, 3, 4)], horizons=c["horizons"],
+                   main=main, reward=c["reward_ratio"], cost=c["cost_percent"] / 100,
+                   short=mode == "FUTURES")
+        closed = k[-1][6] / 1000
+        hours = UNIT_HOURS[interval[-1]] * int(interval[:-1])
+        kept = (a, closed, closed + hours * 3600 + 5, hours)
+        self.cache[symbol, mode] = kept
+        return kept
+
+    def evaluate(self, symbol, mode, events):
+        a, closed, _, hours = self.base(symbol, mode)
+        a, short = dict(a), mode == "FUTURES"
+        live = float(get("/api/v3/ticker/price", symbol=symbol)["price"])
+        action, why = adjust(a["action"], events, time.time())
+        late = too_late(a, live, short)
+        if late:
+            action, why = "CHỜ", late
+        if why:
+            a.update(action=action, why=f"kỹ thuật báo {a['action']} nhưng {why}")
+        action, m = a["action"], a["main"]
+        closed_at = time.strftime("%H:%M %d/%m/%Y", time.localtime(closed))
+        if short:
+            text = futures_report(symbol, a, closed_at, hours, events, live)
+            word = {"MUA": "LONG", "BÁN": "SHORT"}.get(action, action)
+        else:
+            text, word = signal_report(symbol, a, closed_at, self.spot, events, live), action
+        verdict = ("NGHIÊNG " if action != "CHỜ" and not m["proven"] else "") + word
+        plan, number, hold = a["plan"] or {}, None, m["days"] * hours * 3600
+        if JOURNAL:
+            c = self.futures if short else self.spot
+            number = JOURNAL.signal(
+                ts=time.time(), symbol=symbol, mode=mode, candle=closed, verdict=verdict,
+                raw=m["action"], action=action, why=a["why"] if action == "CHỜ" else "", p=m["p"],
+                lo=m["lo"], hi=m["hi"], base=m["base"], proven=int(m["proven"]), score=a["score"],
+                votes=json.dumps(a["votes"], ensure_ascii=False), price=live, risk=plan.get("risk"),
+                reward=plan.get("reward"), ev=plan.get("ev"), cost=c["cost_percent"] / 100, hold=hold)
+        order = None
+        if action == "MUA" or (action == "BÁN" and short):
+            order = {"mode": mode, "symbol": symbol, "side": word, "price": live,
+                     "stop": a["plan"]["risk"], "reward": a["plan"]["reward"],
+                     "hold": hold, "valid": 900 if short else 7200, "signal": number}
+        return {"verdict": verdict, "text": text, "order": order, "mode": mode, "symbol": symbol,
+                "brief": f"{verdict} (tăng {m['p']:.0%} trong"
+                         f" {m['days'] * hours:g} giờ)" if short else
+                         f"{verdict} (tăng {m['p']:.0%} trong {m['days']} ngày)",
+                "why": a["why"] if action == "CHỜ" else ""}
+
+    def all(self):
+        results = {}
+        for s in self.cfg["symbols"]:
+            try:
+                events = influence(self.social, s)
+                for mode in ("FUTURES", "SPOT"):
+                    try:
+                        results[f"{s} {mode}"] = self.evaluate(s, mode, events)
+                    except ValueError as e:
+                        print(f"{s} {mode}: không kết luận được: {e}")
+            except requests.RequestException as e:
+                print(f"{s}: không lấy được dữ liệu: {type(e).__name__}")
+        return results
+
+    def send(self, r, head=""):
+        """Gửi báo cáo đầy đủ kèm nút đặt lệnh Demo và nút mở Binance."""
+        button = self.desk.offer(**r["order"]) if self.desk and r["order"] else None
+        rows = [[{"text": button[0], "callback_data": button[1]}]] if button else []
+        notify(head + r["text"], rows + [trade_link(r["symbol"], r["mode"])])
+
+    def send_all(self, results):
+        lines = [f"  {name}: {r['brief']}" for name, r in results.items()]
+        notify("KẾT LUẬN HIỆN TẠI:\n" + ("\n".join(lines) or "  chưa lấy được dữ liệu"))
+        for r in results.values():
+            if r["order"] or not r["verdict"].endswith("CHỜ"):
+                self.send(r)
+
+
+def path_candles(symbol, mode, start, end):
+    """Nến thật trong khoảng thời gian, để chấm điểm tín hiệu cũ."""
+    k = get("/api/v3/klines", symbol=symbol, interval="5m" if mode == "FUTURES" else "1h",
+            startTime=int(start * 1000), endTime=int(end * 1000) + 1000, limit=1000)
+    return [(r[0] / 1000, float(r[2]), float(r[3]), float(r[4]), r[6] / 1000) for r in k]
+
+
+def run_review(cfg):
+    try:
+        # Chấm nốt các tín hiệu đã hết hạn trước khi viết báo cáo.
+        JOURNAL.resolve(path_candles, limit=2000)
+    except requests.RequestException as e:
+        print(f"Chưa chấm hết được các tín hiệu: {type(e).__name__}")
+    text = JOURNAL.review(30, cfg.get("signal", {}).get("check_minutes", 5))
+    print(text)
+    print(f"\nSố liệu chi tiết: {JOURNAL.export(text)}")
 
 
 def run_signal(cfg):
     social = Social(cfg.get("social", {}), cfg["symbols"])
     social.poll()
-    for s, (_, text) in evaluate_all(cfg, social).items():
-        notify(text, s)
+    for r in Analyst(cfg, social).all().values():
+        notify(r["text"], [trade_link(r["symbol"], r["mode"])])
 
 
 class SignalWatch:
@@ -376,11 +521,14 @@ def watch(cfg):
             w.add(s, ts / 1000, price)
     notify("Bắt đầu theo dõi " + ", ".join(symbols))
     signals, inbox = SignalWatch(), Inbox()
+    desk = make_desk(cfg)
     check_every = cfg.get("signal", {}).get("check_minutes", 5) * 60
     summary_every = cfg.get("signal", {}).get("summary_hours", 12) * 3600
+    last_week = time.strftime("%G-%V")
     next_check, next_summary = 0, time.time() + summary_every
     query = json.dumps(symbols, separators=(",", ":"))
     social, waiting = Social(cfg.get("social", {}), symbols), []
+    analyst, next_trades = Analyst(cfg, social, desk), 0
     while True:
         try:
             for row in get("/api/v3/ticker/price", symbols=query):
@@ -401,24 +549,87 @@ def watch(cfg):
                        + describe(p, post_reaction(p["symbols"][0], p)))
             except requests.RequestException as e:
                 print(f"Không đo được phản ứng giá: {type(e).__name__}")
-        for text in inbox.read():
-            if text.lower().split("@")[0] in ("/signal", "signal"):
-                for s, (_, answer) in evaluate_all(cfg, social).items():
-                    notify(answer, s)
-            else:
-                notify("Nhắn /signal để xem kết luận ngay bây giờ.")
         if time.time() >= next_check:
             next_check = time.time() + check_every
-            for s, (verdict, text) in evaluate_all(cfg, social).items():
-                old = signals.changed(s, verdict, time.time())
-                if old is not None:
-                    head = f"TÍN HIỆU ĐỔI: {old} -> {verdict}\n" if old else ""
-                    notify(head + text, s)
+            JOURNAL.event("sống", "")
+            try:
+                JOURNAL.resolve(path_candles)
+            except requests.RequestException as e:
+                print(f"Chưa chấm điểm được tín hiệu cũ: {type(e).__name__}")
+            results = analyst.all()
+            first = not signals.current
+            for name, r in results.items():
+                old = signals.changed(name, r["verdict"], time.time())
+                if old is None or (first and not old):
+                    continue
+                head = f"TÍN HIỆU ĐỔI: {old} -> {r['verdict']}\n" if old else ""
+                if r["verdict"] == "CHỜ":
+                    if old:
+                        notify(f"{name}: {old} -> CHỜ. {r['why']}")
+                else:
+                    analyst.send(r, head)
+            if first and results:
+                analyst.send_all(results)
+        if time.time() >= next_trades:
+            next_trades = time.time() + 30
+            desk.check()
+        week = time.strftime("%G-%V")
+        if week != last_week:
+            last_week = week
+            notify_long("BÁO CÁO TUẦN\n" + JOURNAL.review(30, check_every / 60))
         if summary_every and time.time() >= next_summary:
             next_summary = time.time() + summary_every
             notify("Bot vẫn đang chạy. Kết luận hiện tại:\n"
                    + "\n".join(f"  {s}: {v}" for s, v in signals.current.items()))
-        time.sleep(cfg["poll_seconds"])
+        # Chờ tin nhắn trong lúc nghỉ, nên bấm nút là bot phản hồi gần như ngay.
+        for kind, value in inbox.wait(cfg["poll_seconds"]):
+            if kind == "tap":
+                desk.tap(value)
+            elif value.lower().split("@")[0] in ("/signal", "signal"):
+                analyst.send_all(analyst.all())
+            elif value.lower().split("@")[0] in ("/report", "report"):
+                notify_long(JOURNAL.review(30, check_every / 60))
+            else:
+                notify("Nhắn /signal để xem kết luận ngay bây giờ, /report để xem đánh giá 30 ngày.")
+
+
+def make_desk(cfg):
+    key, secret = os.getenv("BINANCE_DEMO_KEY"), os.getenv("BINANCE_DEMO_SECRET")
+    markets = {}
+    if key and secret:
+        markets = {"FUTURES": Futures(key, secret, {**FUTURES, **cfg.get("futures", {})}),
+                   "SPOT": Spot(key, secret, {**SPOT, **cfg.get("signal", {})})}
+    return Desk(markets, say, JOURNAL)
+
+
+def save_env(**values):
+    path = HERE / ".env"
+    old = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
+    keep = [x for x in old if x.partition("=")[0].strip() not in values]
+    path.write_text("\n".join([*keep, *(f"{k}={v}" for k, v in values.items())]) + "\n", encoding="utf-8")
+    os.environ.update(values)
+
+
+def run_demo(cfg):
+    print("1. Đăng nhập Binance, mở https://demo.binance.com, vào API Management và tạo API key.\n"
+          "   Chỉ dùng key của trang Demo. KHÔNG dán key tài khoản thật vào đây.")
+    key = input("2. Dán API key: ").strip()
+    secret = getpass("3. Dán Secret key (sẽ không hiện ra màn hình) rồi Enter: ").strip()
+    ok = []
+    for name, market in (("Futures", Futures(key, secret, FUTURES)), ("Spot", Spot(key, secret, SPOT))):
+        try:
+            if name == "Futures":
+                print(f"   Futures Demo: kết nối được, số dư {market.balance()[0]:,.2f} USDT")
+            else:
+                market.c.send("GET", "/api/v3/account", omitZeroBalances="true")
+                print("   Spot Demo: kết nối được")
+            ok.append(name)
+        except TradeError as e:
+            print(f"   {name} Demo: {e}")
+    if not ok:
+        sys.exit("Chưa kết nối được. Kiểm tra lại key rồi chạy lại.")
+    save_env(BINANCE_DEMO_KEY=key, BINANCE_DEMO_SECRET=secret)
+    print("Đã lưu vào file .env trên máy này. Khởi động lại start.bat để bật nút đặt lệnh.")
 
 
 def run_setup(cfg):
@@ -443,12 +654,7 @@ def run_setup(cfg):
         sys.exit(f"Không kết nối được Telegram: {type(e).__name__}")
     if chat is None:
         sys.exit("Chưa nhận được tin nào. Chạy lại lệnh setup rồi nhắn cho bot.")
-    path = HERE / ".env"
-    old = path.read_text(encoding="utf-8-sig").splitlines() if path.exists() else []
-    keep = [x for x in old if x.partition("=")[0].strip() not in ("TELEGRAM_TOKEN", "TELEGRAM_CHAT_ID")]
-    path.write_text("\n".join([*keep, f"TELEGRAM_TOKEN={token}", f"TELEGRAM_CHAT_ID={chat['id']}"])
-                    + "\n", encoding="utf-8")
-    os.environ.update(TELEGRAM_TOKEN=token, TELEGRAM_CHAT_ID=str(chat["id"]))
+    save_env(TELEGRAM_TOKEN=token, TELEGRAM_CHAT_ID=str(chat["id"]))
     print(f"Đã kết nối với {chat.get('first_name', 'bạn')}. Token chỉ lưu trong file .env trên máy này.")
     notify("Bot giá đã kết nối. Từ giờ tin sẽ gửi về đây.")
 
@@ -460,23 +666,40 @@ class Inbox:
         self.token, self.chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
         self.offset = 0
 
-    def read(self):
+    def wait(self, seconds):
+        """Đợi tối đa `seconds` giây. Trả về [("text", chữ)] hoặc [("tap", dữ liệu nút)]."""
         if not (self.token and self.chat):
+            time.sleep(seconds)
             return []
+        api = f"https://api.telegram.org/bot{self.token}/"
         try:
-            res = requests.get(f"https://api.telegram.org/bot{self.token}/getUpdates",
-                               params={"offset": self.offset, "timeout": 0}, timeout=10).json()
-        except requests.RequestException as e:
+            res = requests.get(api + "getUpdates", timeout=seconds + 10, params={
+                "offset": self.offset, "timeout": seconds,
+                "allowed_updates": '["message","callback_query"]'}).json()
+        except (requests.RequestException, ValueError) as e:
             print(f"Không đọc được tin Telegram: {type(e).__name__}")
+            time.sleep(seconds)
             return []
-        texts = []
+        if not res.get("ok"):
+            print(f"Telegram báo lỗi {res.get('error_code')}. Có thể đang mở hai cửa sổ bot.")
+            time.sleep(seconds)
+        events = []
         for u in res.get("result", []):
             self.offset = u["update_id"] + 1
-            m = u.get("message", {})
-            if (str(m.get("chat", {}).get("id")) == self.chat and m.get("text")
-                    and time.time() - m.get("date", 0) < 120):  # bỏ tin cũ khi bot vừa mở lại
-                texts.append(m["text"].strip())
-        return texts
+            tap = u.get("callback_query")
+            m = tap.get("message", {}) if tap else u.get("message", {})
+            sender = (tap or m).get("from", {}).get("id")
+            if str(m.get("chat", {}).get("id")) != self.chat or str(sender) != self.chat:
+                continue
+            if tap:
+                events.append(("tap", tap.get("data", "")))
+                try:
+                    requests.post(api + "answerCallbackQuery", json={"callback_query_id": tap["id"]}, timeout=10)
+                except requests.RequestException:
+                    pass  # chỉ để tắt biểu tượng chờ trên nút
+            elif m.get("text") and time.time() - m.get("date", 0) < 120:
+                events.append(("text", m["text"].strip()))
+        return events
 
 
 def load_env():
@@ -488,16 +711,18 @@ def load_env():
                 os.environ.setdefault(key.strip(), value.strip())
 
 
-COMMANDS = {"setup": run_setup, "signal": run_signal, "posts": run_posts, "analyze": run_analysis, "compare": run_compare, "watch": watch}
+COMMANDS = {"setup": run_setup, "demo": run_demo, "signal": run_signal, "review": run_review, "posts": run_posts, "analyze": run_analysis, "compare": run_compare, "watch": watch}
 
 
 def main():
+    global JOURNAL
     for stream in (sys.stdout, sys.stderr):
         stream.reconfigure(encoding="utf-8")  # để Windows in được tiếng Việt
     if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
         sys.exit(__doc__)
     load_env()
     cfg = json.loads((HERE / "config.json").read_text(encoding="utf-8-sig"))
+    JOURNAL = Journal(cfg)
     try:
         COMMANDS[sys.argv[1]](cfg)
     except KeyboardInterrupt:

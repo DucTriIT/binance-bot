@@ -13,9 +13,19 @@
     "capital_usdt": 1000,
     "risk_percent": 1,
     "max_position_percent": 25,
-    "reward_ratio": 1.5,
-    "main_days": 7,
-    "horizons": [1, 7, 30]
+    "reward_ratio": 2,
+    "main_days": 30,
+    "horizons": [7, 30]
+  },
+  "futures": {
+    "interval": "4h",
+    "main_bars": 6,
+    "horizons": [1, 6, 18],
+    "risk_percent": 1,
+    "max_leverage": 3,
+    "max_margin_percent": 25,
+    "max_open": 3,
+    "reward_ratio": 1.5
   },
   "social": {
     "telegram_every_seconds": 15,

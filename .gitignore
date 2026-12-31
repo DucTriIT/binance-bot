@@ -2,6 +2,10 @@
 .env
 .env.*
 posts.jsonl
+trades.json
+trades.tmp
+journal.db*
+review-*.zip
 
 __pycache__/
 *.pyc

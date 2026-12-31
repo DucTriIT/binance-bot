@@ -116,7 +116,8 @@ def trade_plan(h, l, c, atr, score, days, side, reward, cost):
             "p_stop": float((result < 0).mean()) if len(r) else 0.0}
 
 
-def signal(h, l, c, horizons=(1, 7, 30), main=7, reward=1.5, cost=0.0015):
+def signal(h, l, c, horizons=(1, 7, 30), main=7, reward=1.5, cost=0.0015,
+           short=False):
     h, l, c = (np.asarray(v, dtype=float) for v in (h, l, c))
     if len(c) < WARMUP + 365 + 10 * max(horizons):
         raise ValueError(f"Cần ít nhất {WARMUP + 365 + 10 * max(horizons)} nến ngày,"
@@ -130,9 +131,9 @@ def signal(h, l, c, horizons=(1, 7, 30), main=7, reward=1.5, cost=0.0015):
     action, plan, why = chosen["action"], None, "không bên nào đủ lệch"
     if action != "CHỜ":
         plan = trade_plan(h, l, c, atr, score, main, 1 if action == "MUA" else -1, reward, cost)
-        if action == "MUA" and plan["ev"] <= 0:
-            action, why = "CHỜ", f"nghiêng mua nhưng kỳ vọng sau phí âm ({plan['ev']:+.2f}R)"
-        elif action == "MUA" and plan["risk"] > 0.4:
+        if (action == "MUA" or short) and plan["ev"] <= 0:
+            action, why = "CHỜ", f"nghiêng {action.lower()} nhưng kỳ vọng sau phí âm ({plan['ev']:+.2f}R)"
+        elif (action == "MUA" or short) and plan["risk"] > 0.4:
             action, why = "CHỜ", "biến động quá lớn, không đặt được mức cắt lỗ hợp lý"
     return {"price": float(c[-1]), "score": int(score[-1]), "action": action,
             "why": why, "plan": plan,

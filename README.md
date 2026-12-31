@@ -1,6 +1,6 @@
 # Bot báo giá và phân tích chu kỳ Binance
 
-Bot chỉ đọc giá công khai. Không cần API key Binance và không đặt lệnh.
+Bot cho hai loại tín hiệu: **spot** dài hạn (30 ngày, chỉ mua) và **futures** ngắn hạn (24 giờ, LONG hoặc SHORT). Đọc giá không cần API key. Đặt lệnh chỉ chạy trên **tài khoản Demo, tiền ảo**.
 
 ## Chạy tự động (Windows)
 
@@ -10,18 +10,48 @@ Bot chỉ đọc giá công khai. Không cần API key Binance và không đặt
 
 Bot kiểm tra tín hiệu mỗi 5 phút và chỉ nhắn khi kết luận đổi, ví dụ CHỜ -> MUA. Mỗi 12 giờ nó gửi một tin ngắn để bạn biết bot còn sống. Máy phải bật, không ngủ và có mạng. Chỉ mở một cửa sổ bot, nếu không tin sẽ bị gửi hai lần.
 
-Dưới mỗi tín hiệu có nút mở trang spot của coin đó trên Binance. Bot không tự đặt lệnh. Nhắn `/signal` cho bot để hỏi kết luận bất cứ lúc nào, bot trả lời trong khoảng 15-30 giây.
+Dưới mỗi tín hiệu có nút mở trang spot của coin đó trên Binance. Bot không bao giờ tự đặt lệnh khi bạn chưa xác nhận. Nhắn `/signal` cho bot để hỏi kết luận bất cứ lúc nào, bot thường trả lời trong vài giây.
 
 Token Telegram nằm trong file `.env`, không gửi file này cho ai.
+
+## Nút đặt lệnh bằng tiền ảo
+
+1. Bấm đúp `setup-demo.bat`, dán API key tạo ở https://demo.binance.com. Không dùng key tài khoản thật.
+2. Khởi động lại `start.bat`.
+3. Tín hiệu trên Telegram sẽ có nút LONG / SHORT / MUA NGAY. Bấm nút, xem lại khối lượng và mức lỗ, rồi bấm XÁC NHẬN.
+
+Bot làm gì để không cháy tài khoản:
+
+- Tính khối lượng theo số dư, sao cho chạm cắt lỗ mất khoảng 1% số dư, đã gồm phí.
+- Futures dùng ký quỹ cô lập, đòn bẩy tối đa 3x, và tự giảm nếu điểm thanh lý không xa ít nhất gấp đôi cắt lỗ.
+- Tối đa 3 vị thế futures cùng lúc, mỗi coin một vị thế.
+- Đặt cắt lỗ và chốt lời trên sàn ngay sau khi khớp. Nếu đặt không được, bot đóng vị thế ngay.
+- Huỷ lệnh nếu giá đã chạy quá 1/4 khoảng cắt lỗ. Nhắc đóng khi hết thời hạn tín hiệu.
+
+Tài khoản futures Demo phải ở One-way Mode. Giá Demo gần giống nhưng không y hệt giá thật.
+
+## Lưu vết và đánh giá
+
+Bot tự ghi mọi thứ vào `journal.db`:
+
+- Mọi kết luận, kể cả CHỜ và tín hiệu bạn không vào lệnh, kèm giá, xác suất, từng phiếu kỹ thuật và lý do bị chặn.
+- Kết quả thật của từng tín hiệu khi hết tầm nhìn: chạm chốt lời, cắt lỗ hay hết hạn, lãi lỗ theo R sau phí.
+- Lệnh Demo, nút đã bấm, mọi tin đã gửi, và phiên bản code/cấu hình lúc đó.
+
+Xem đánh giá: nhắn `/report` trên Telegram, hoặc bấm đúp `review.bat` để có thêm file `review-NGÀY.zip` mở được bằng Excel. Mỗi tuần bot tự gửi một báo cáo.
+
+Nguyên tắc khi chỉnh bot: chờ ít nhất 30 lệnh, mỗi lần chỉ đổi một thứ, rồi đo lại từ đầu. Chỉnh theo vài lệnh thua gần nhất thường làm bot tệ hơn. Tín hiệu spot cần 30 ngày mới chấm điểm được. Muốn giữ dữ liệu lâu dài thì sao lưu `journal.db`.
 
 ## Lệnh gõ tay (không bắt buộc)
 
 ```
 python -m pip install -r requirements.txt
 python bot.py setup
+python bot.py demo
 python bot.py watch
 python bot.py signal
 python bot.py posts
+python bot.py review
 python bot.py compare
 python bot.py analyze
 ```
@@ -50,12 +80,12 @@ python bot.py analyze
 
 - **Xác suất** lấy từ lịch sử: trong những ngày có tổng phiếu gần giống hôm nay (lệch tối đa 1), bao nhiêu lần giá tăng sau N ngày. Ít mẫu thì xác suất bị kéo về 50%.
 - **MUA** khi xác suất tăng từ 55%, **BÁN** khi từ 45% trở xuống, còn lại là **CHỜ**.
-- Kết luận dành cho **spot**, không phải futures. Nếu giá hiện tại đã đi quá 1/4 khoảng cắt lỗ so với giá đóng nến, bot chuyển MUA thành CHỜ.
+- Mỗi coin có hai kết luận riêng, ghi rõ SPOT hoặc FUTURES. Nếu giá hiện tại đã đi quá 1/4 khoảng cắt lỗ so với giá đóng nến, bot chuyển MUA thành CHỜ.
 - **NGHIÊNG** nghĩa là cách đoán này chưa chứng minh được là tốt hơn mức nền trên dữ liệu quá khứ.
 - **Mức nền** là tỷ lệ tăng của mọi ngày, không xét phiếu. Xác suất gần mức nền nghĩa là các phiếu gần như không thêm thông tin.
-- Xác suất tính từ nến ngày nên chỉ đổi khi nến ngày đóng, lúc 7 giờ sáng Việt Nam. Trong ngày, kết luận vẫn có thể đổi nếu giá chạy xa hoặc có bài đăng gây biến động.
+- Xác suất spot đổi khi nến ngày đóng (7 giờ sáng Việt Nam), futures đổi mỗi 4 giờ. Giữa hai lần đó, kết luận vẫn có thể đổi nếu giá chạy xa hoặc có bài đăng gây biến động.
 
-- **Cắt lỗ** cách giá vào 2N (N là biên độ dao động trung bình 20 ngày, theo quy tắc Turtle). **Chốt lời** xa gấp 1,5 lần cắt lỗ.
+- **Cắt lỗ** cách giá vào 2N (N là biên độ dao động trung bình 20 ngày, theo quy tắc Turtle). **Chốt lời** xa gấp 2 lần cắt lỗ với spot, 1,5 lần với futures.
 - **Kỳ vọng** tính từ các lần tương tự trong quá khứ, đã trừ phí. Nếu bằng 0 hoặc âm, bot chuyển MUA thành CHỜ.
 - **Mua tối đa** tính sao cho chạm cắt lỗ thì mất khoảng 1% vốn cộng phí, và không quá 25% vốn cho một coin.
 
@@ -71,9 +101,11 @@ python bot.py analyze
 | `reward_ratio` | Chốt lời xa gấp mấy lần cắt lỗ |
 | `main_days`, `horizons` | Tầm nhìn chính và các tầm nhìn phụ, tính bằng ngày |
 
+Mục `futures`: `main_bars` và `horizons` tính bằng số nến 4 giờ, `max_leverage` là đòn bẩy tối đa, `max_margin_percent` là % số dư tối đa làm ký quỹ một lệnh.
+
 ### Quy tắc để không cháy tài khoản
 
-1. Chỉ spot. Không futures, không margin, không vay.
+1. Không tăng đòn bẩy hay mức rủi ro 1% để gỡ lỗ.
 2. Đặt lệnh OCO trên Binance ngay sau khi mua, để cắt lỗ và chốt lời nằm sẵn trên sàn.
 3. Không dời cắt lỗ xuống, không mua thêm khi đang lỗ.
 4. Tổng lỗ trong tháng tới 6% vốn thì nghỉ đến tháng sau.
