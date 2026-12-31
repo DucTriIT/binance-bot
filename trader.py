@@ -102,6 +102,14 @@ class Futures:
         return {p["symbol"]: p for p in self.c.send("GET", "/fapi/v3/positionRisk")
                 if float(p["positionAmt"]) != 0}
 
+    def stops(self):
+        """Giá cắt lỗ đang chờ trên sàn của từng coin, dạng {coin: [giá]}."""
+        found = {}
+        for o in self.c.send("GET", "/fapi/v1/openAlgoOrders"):
+            if o.get("orderType") in ("STOP_MARKET", "STOP"):
+                found.setdefault(o["symbol"], []).append(float(o["triggerPrice"]))
+        return found
+
     def balance(self):
         row = next((b for b in self.c.send("GET", "/fapi/v3/balance") if b["asset"] == "USDT"), None)
         if row is None:
@@ -209,6 +217,12 @@ class Spot:
 
     def price(self, symbol):
         return float(self.c.send("GET", "/api/v3/ticker/price", signed=False, symbol=symbol)["price"])
+
+    def cash(self, quote="USDT"):
+        """(còn trống, đang nằm trong lệnh chờ)"""
+        rows = self.c.send("GET", "/api/v3/account", omitZeroBalances="true")["balances"]
+        row = next((b for b in rows if b["asset"] == quote), {"free": 0, "locked": 0})
+        return float(row["free"]), float(row.get("locked", 0))
 
     def plan(self, symbol, side, stop, reward):
         if side != "MUA":
@@ -339,6 +353,7 @@ class Desk:
             raise TradeError("Nút này đã hết hạn hoặc đã dùng. Nhắn /signal để lấy tín hiệu mới")
         market = self.markets[o["mode"]]
         plan = market.plan(o["symbol"], o["side"], o["stop"], o["reward"])
+        self.check_lock(o["mode"], plan["balance"] if o["mode"] == "FUTURES" else self.spot_total(plan["balance"]))
         moved = plan["price"] / o["price"] - 1
         if abs(moved) > o["stop"] / 4:
             raise TradeError(f"Giá đã đi {moved:+.1%} so với lúc có tín hiệu, bỏ lệnh này")
@@ -361,6 +376,83 @@ class Desk:
         if done["liquidation"]:
             text += f"\n  Thanh lý {money(done['liquidation'])}"
         self.say(text, [("Đóng lệnh ngay", "close:" + key)])
+
+    def month_loss(self, mode, balance):
+        """(lãi/lỗ tháng này, % lỗ so với vốn đầu tháng, mức khóa %)."""
+        pnl = self.journal.month_pnl(mode) if self.journal else 0
+        start = balance - pnl
+        return pnl, max(0, -pnl / start * 100) if start > 0 else 0, self.markets[mode].cfg["max_month_loss_percent"]
+
+    def spot_total(self, free):
+        """Vốn spot: tiền còn trống cộng số tiền đã bỏ vào các lệnh bot đang giữ."""
+        return free + sum(t["value"] for t in self.trades if t["mode"] == "SPOT")
+
+    def check_lock(self, mode, balance):
+        pnl, loss, limit = self.month_loss(mode, balance)
+        if limit and loss >= limit:
+            raise TradeError(f"Đã lỗ {-pnl:,.2f} USDT ({loss:.1f}%) trong tháng này, chạm mức khóa {limit:g}%."
+                             f" Nút đặt lệnh {mode} mở lại vào đầu tháng sau")
+
+    def month_line(self, mode, balance):
+        pnl, loss, limit = self.month_loss(mode, balance)
+        lock = " -> ĐANG KHÓA nút đặt lệnh" if limit and loss >= limit else f" (khóa khi lỗ {limit:g}%)" if limit else ""
+        return f"  Lãi/lỗ lệnh bot đã đóng tháng này: {pnl:+,.2f} USDT{lock}"
+
+    def overview(self):
+        """Số dư, vị thế và tổng rủi ro của tài khoản Demo."""
+        if not self.markets:
+            return "Chưa có API key Demo. Chạy setup-demo.bat trên máy tính, rồi mở lại start.bat."
+        lines = ["TÀI KHOẢN DEMO (tiền ảo)"]
+        for mode, show in (("FUTURES", self.futures_overview), ("SPOT", self.spot_overview)):
+            lines.append(f"\n== {mode} ==")
+            try:
+                lines += show(self.markets[mode])
+            except (TradeError, KeyError, ValueError) as e:
+                lines.append(f"  Không đọc được: {e if isinstance(e, TradeError) else type(e).__name__}")
+        return "\n".join(lines)
+
+    def futures_overview(self, market):
+        total, free = market.balance()
+        held = market.positions()
+        floating = sum(float(p.get("unRealizedProfit", 0)) for p in held.values())
+        lines = [f"  Số dư {total:,.2f} USDT, còn trống {free:,.2f}",
+                 f"  Lãi/lỗ đang chạy {floating:+,.2f} USDT", self.month_line("FUTURES", total),
+                 f"  Vị thế đang mở: {len(held)}/{market.cfg['max_open']}"]
+        try:
+            stops = market.stops() if held else {}
+        except TradeError as e:
+            return lines + [f"  Không kiểm tra được cắt lỗ: {e}"] + [f"  - {s}" for s in held]
+        risk, bare = 0.0, []
+        for symbol, p in held.items():
+            qty, mark = float(p["positionAmt"]), float(p["markPrice"])
+            side = 1 if qty > 0 else -1
+            lines.append(f"\n  {symbol} {'LONG' if side > 0 else 'SHORT'}, giá trị {abs(qty) * mark:,.0f} USDT,"
+                         f" {float(p.get('unRealizedProfit', 0)):+,.2f} USDT\n"
+                         f"    Vào {money(float(p['entryPrice']))}, hiện tại {money(mark)}")
+            if symbol in stops:
+                stop = max(stops[symbol]) if side > 0 else min(stops[symbol])
+                loss = max(0, (mark - stop) * qty)
+                risk += loss
+                lines.append(f"    Cắt lỗ {money(stop)}, chạm thì giảm thêm {loss:,.2f} USDT so với bây giờ")
+            else:
+                bare.append(symbol)
+                lines.append("    KHÔNG CÓ CẮT LỖ trên sàn")
+        if held:
+            lines.append(f"\n  Nếu mọi cắt lỗ cùng khớp: giảm khoảng {risk:,.2f} USDT ({risk / max(total, 1e-9):.1%} số dư)")
+        if bare:
+            lines.append(f"  CẢNH BÁO: {', '.join(bare)} chưa có cắt lỗ, nên con số trên chưa gồm rủi ro của lệnh này")
+        return lines
+
+    def spot_overview(self, market):
+        free, locked = market.cash()
+        held = [t for t in self.trades if t["mode"] == "SPOT"]
+        lines = [f"  USDT còn trống {free:,.2f}" + (f", đang nằm trong lệnh chờ {locked:,.2f}" if locked else ""),
+                 self.month_line("SPOT", self.spot_total(free)), f"  Lệnh bot đang giữ: {len(held)}"]
+        for t in held:
+            now = market.price(t["symbol"])
+            lines.append(f"  - {t['symbol']}: mua {money(t['entry'])}, hiện tại {money(now)}"
+                         f" ({now / t['entry'] - 1:+.1%}), cắt lỗ {money(t['stop'])}, chốt lời {money(t['target'])}")
+        return lines
 
     def preview(self, o, p):
         lines = [f"XÁC NHẬN LỆNH (tiền ảo): {o['side']} {o['symbol']} {o['mode']}",

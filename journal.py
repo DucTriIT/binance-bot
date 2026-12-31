@@ -146,6 +146,13 @@ class Journal:
     def closed(self, key, pnl, why):
         self.run("UPDATE orders SET closed=?, pnl=?, why=? WHERE id=?", (time.time(), pnl, why, key))
 
+    def month_pnl(self, mode):
+        """Lãi/lỗ của các lệnh bot đã đóng từ đầu tháng này (giờ máy tính)."""
+        now = time.localtime()
+        start = time.mktime((now.tm_year, now.tm_mon, 1, 0, 0, 0, 0, 0, -1))
+        return self.rows("SELECT COALESCE(SUM(pnl), 0) AS x FROM orders WHERE mode=? AND closed>=?",
+                         (mode, start))[0]["x"]
+
     def resolve(self, candles, limit=20):
         """Chấm điểm các tín hiệu đã hết tầm nhìn. candles(symbol, mode, từ, đến) lấy nến."""
         for s in self.rows("SELECT * FROM signals WHERE resolved=0 AND ts+hold<? ORDER BY ts LIMIT ?",

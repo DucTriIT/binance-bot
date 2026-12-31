@@ -69,10 +69,11 @@ def closed_candles(symbol, interval, count):
 
 
 SPOT = {"horizons": [7, 30], "main_days": 30, "capital_usdt": 1000, "risk_percent": 1,
-        "max_position_percent": 25, "reward_ratio": 2, "cost_percent": 0.15}
+        "max_position_percent": 25, "reward_ratio": 2, "cost_percent": 0.15,
+        "max_month_loss_percent": 6}
 FUTURES = {"interval": "4h", "candles": 9000, "horizons": [1, 6, 18], "main_bars": 6,
            "risk_percent": 1, "max_leverage": 3, "max_margin_percent": 25, "max_open": 3,
-           "reward_ratio": 1.5, "cost_percent": 0.1}
+           "reward_ratio": 1.5, "cost_percent": 0.1, "max_month_loss_percent": 6}
 
 
 def trade_link(symbol, mode):
@@ -648,6 +649,8 @@ def watch(cfg):
                 analyst.send_all(analyst.all())
             elif command == "report":
                 notify_long(JOURNAL.review(30, check_every / 60))
+            elif command == "balance":
+                notify_long(desk.overview())
             elif command in ("compare", "analyze", "posts"):
                 job.start(command)
             else:
@@ -735,6 +738,7 @@ def run_setup(cfg):
 
 
 MENU = {"signal": "Kết luận hiện tại của tất cả các cặp", "report": "Đánh giá 30 ngày qua",
+        "balance": "Số dư Demo, lệnh đang mở và tổng rủi ro",
         "compare": "So sánh 9 thuật toán trên lịch sử giá", "analyze": "Phân tích chu kỳ giá",
         "posts": "Bài của người ảnh hưởng và phản ứng giá", "help": "Danh sách lệnh"}
 
