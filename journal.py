@@ -13,7 +13,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from market import FIELDS
+from market import FIELDS, STRENGTH
 
 HERE = Path(__file__).parent
 STORE = HERE / "journal.db"
@@ -97,6 +97,11 @@ class Journal:
         self.db = sqlite3.connect(STORE, timeout=10)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        # Nhật ký tạo từ bản cũ có thể thiếu cột của các yếu tố thêm sau.
+        have = {r["name"] for r in self.rows("PRAGMA table_info(features)")}
+        for name in FIELDS:
+            if name not in have:
+                self.run(f"ALTER TABLE features ADD COLUMN {name} REAL")
         self.version = version_of(cfg)
         self.run("INSERT OR IGNORE INTO versions VALUES(?,?,?)",
                  (self.version, time.time(), json.dumps(cfg, ensure_ascii=False)))
@@ -252,18 +257,24 @@ class Journal:
         return lines
 
     def trials(self, since):
-        """Yếu tố đang thử: khi giá trị cao và khi thấp, tỷ lệ tăng giá có khác nhau không."""
-        rows = self.rows("SELECT f.*, s.mode, s.symbol, s.candle, s.up, s.resolved, s.hold FROM features f"
+        """Yếu tố đang thử: khi giá trị cao và khi thấp, kết quả có khác nhau không.
+
+        Yếu tố có hướng thì đo tỷ lệ giá tăng. Yếu tố đo độ mạnh thì đo tỷ lệ phiếu đúng hướng.
+        """
+        rows = self.rows("SELECT f.*, s.mode, s.symbol, s.candle, s.up, s.score, s.resolved, s.hold FROM features f"
                          " JOIN signals s ON s.id=f.signal WHERE s.ts>=?", (since,))
         if not rows:
             return []
         lines = ["\n== YẾU TỐ ĐANG THỬ (chỉ ghi lại, chưa dùng ra tín hiệu) =="]
         for name, title in FIELDS.items():
             have = [r for r in rows if r[name] is not None]
+            strength = name in STRENGTH
+            good = lambda r: (r["score"] > 0) == bool(r["up"]) if strength else bool(r["up"])
             found = []
             for mode, step in (("FUTURES", 4 * 3600), ("SPOT", 86400)):
                 part = list({(r["symbol"], r["candle"]): r for r in have
-                             if r["mode"] == mode and r["resolved"] == 1}.values())
+                             if r["mode"] == mode and r["resolved"] == 1
+                             and not (strength and r["score"] == 0)}.values())
                 if not part:
                     continue
                 # Các tín hiệu liền nhau dùng chung phần lớn đường giá nên số mẫu thật ít hơn.
@@ -272,10 +283,11 @@ class Journal:
                     continue
                 part.sort(key=lambda r: r[name])
                 half = len(part) // 2
-                low, high = (sum(r["up"] for r in x) / len(x) for x in (part[:half], part[half:]))
+                low, high = (sum(map(good, x)) / len(x) for x in (part[:half], part[half:]))
                 margin = 1.96 * math.sqrt((low * (1 - low) + high * (1 - high)) / (real / 2))
                 note = "đáng xem kỹ" if abs(high - low) > margin else "chưa thấy khác biệt"
-                found.append(f"{mode} cao {high:.0%} / thấp {low:.0%} tăng giá -> {note}")
+                found.append(f"{mode} cao {high:.0%} / thấp {low:.0%}"
+                             f" {'phiếu đúng hướng' if strength else 'giá tăng'} -> {note}")
             lines.append(f"  {title}: đã ghi {len(have)}/{len(rows)}. " + ("; ".join(found) or "Chưa đủ mẫu"))
         return lines
 

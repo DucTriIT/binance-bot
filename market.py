@@ -1,16 +1,34 @@
-"""Thu thập các yếu tố ĐANG THỬ: funding, open interest, khối lượng, hướng BTC.
+"""Thu thập các yếu tố ĐANG THỬ: ADX, nến ngày, funding, open interest, khối lượng, hướng BTC.
 
 Chỉ ghi vào nhật ký để đánh giá sau. Không được dùng để ra tín hiệu.
 """
 import time
 
+import numpy as np
 import requests
+
+from strategies import ema
 
 URL = "https://fapi.binance.com"  # dữ liệu công khai của sàn thật, không cần API key
 FIELDS = {"funding": "Funding rate", "oi_change": "Open interest đổi trong 24 giờ",
           "long_short": "Tỷ lệ tài khoản Long/Short", "volume_ratio": "Khối lượng so với trung bình 20 nến",
           "taker_buy": "Tỷ lệ mua chủ động", "btc_change": "BTC đổi trong nến gần nhất",
-          "btc_score": "Tổng phiếu kỹ thuật của BTC"}
+          "btc_score": "Tổng phiếu kỹ thuật của BTC", "adx": "ADX (độ mạnh xu hướng)",
+          "daily_score": "Tổng phiếu trên nến ngày (cho futures)"}
+# Các yếu tố đo độ mạnh, không có hướng: phải hỏi "phiếu kỹ thuật có đúng hơn không",
+# chứ không phải "giá có hay tăng hơn không".
+STRENGTH = {"adx", "volume_ratio", "oi_change"}
+
+
+def adx(h, l, c, n=14):
+    """ADX của Welles Wilder. Thường coi trên 25 là có xu hướng, dưới 20 là đi ngang."""
+    up, down = np.diff(h), -np.diff(l)
+    plus = np.where((up > down) & (up > 0), up, 0.0)
+    minus = np.where((down > up) & (down > 0), down, 0.0)
+    true_range = np.maximum(h[1:], c[:-1]) - np.minimum(l[1:], c[:-1])
+    span = np.maximum(ema(true_range, 1 / n), 1e-300)
+    p, m = ema(plus, 1 / n) / span, ema(minus, 1 / n) / span
+    return float(100 * ema(np.abs(p - m) / np.maximum(p + m, 1e-300), 1 / n)[-1])
 
 
 def candle_features(k):
@@ -18,7 +36,8 @@ def candle_features(k):
     volume = [float(row[5]) for row in k[-21:]]
     usual = sum(volume[:-1]) / max(len(volume) - 1, 1)
     last = k[-1]
-    return {"volume_ratio": volume[-1] / usual if usual > 0 else None,
+    h, l, c = (np.array([float(row[i]) for row in k[-300:]]) for i in (2, 3, 4))
+    return {"adx": adx(h, l, c), "volume_ratio": volume[-1] / usual if usual > 0 else None,
             "taker_buy": float(last[9]) / volume[-1] if len(last) > 9 and volume[-1] > 0 else None,
             "change": float(k[-1][4]) / float(k[-2][4]) - 1}
 

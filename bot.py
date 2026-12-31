@@ -409,11 +409,13 @@ class Analyst:
         """Ghi các yếu tố đang thử cho tín hiệu mới. Hỏng thì bỏ qua, không cản tín hiệu."""
         if number is None or JOURNAL.has_features(number):
             return
-        values = {k: a["candle"][k] for k in ("volume_ratio", "taker_buy")}
+        values = {k: a["candle"][k] for k in ("adx", "volume_ratio", "taker_buy")}
         values.update(self.market.read(symbol))
         try:
             btc = self.base("BTCUSDT", mode)[0]
             values.update(btc_change=btc["candle"]["change"], btc_score=btc["score"])
+            if mode == "FUTURES":
+                values["daily_score"] = self.base(symbol, "SPOT")[0]["score"]
         except (requests.RequestException, ValueError):
             pass
         JOURNAL.features(number, values)
