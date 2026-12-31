@@ -40,6 +40,7 @@
        "only_if_mentions": ["Trump", "Musk", "Elon", "CZ", "Changpeng Zhao", "Richard Teng", "Yi He", "Powell", "Warsh"]}
     ]
   },
+  "ai": {"enabled": true, "model": "haiku"},
   "analysis": {
     "interval": "1h",
     "candles": 6000,
