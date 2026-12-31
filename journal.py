@@ -13,7 +13,7 @@ import time
 import zipfile
 from pathlib import Path
 
-from market import FIELDS, STRENGTH
+from market import FIELDS, SIGNED, STRENGTH
 
 HERE = Path(__file__).parent
 STORE = HERE / "journal.db"
@@ -268,8 +268,9 @@ class Journal:
 
         Yếu tố có hướng thì đo tỷ lệ giá tăng. Yếu tố đo độ mạnh thì đo tỷ lệ phiếu đúng hướng.
         """
-        rows = self.rows("SELECT f.*, s.mode, s.symbol, s.candle, s.up, s.score, s.resolved, s.hold FROM features f"
-                         " JOIN signals s ON s.id=f.signal WHERE s.ts>=?", (since,))
+        everything = self.rows("SELECT f.*, s.ts, s.mode, s.symbol, s.candle, s.up, s.score, s.resolved, s.hold"
+                               " FROM features f JOIN signals s ON s.id=f.signal")
+        rows = [r for r in everything if r["ts"] >= since]
         if not rows:
             return []
         lines = ["\n== YẾU TỐ ĐANG THỬ (chỉ ghi lại, chưa dùng ra tín hiệu) =="]
@@ -284,6 +285,9 @@ class Journal:
                              and not (strength and r["score"] == 0)}.values())
                 if not part:
                     continue
+                if name in SIGNED:
+                    found += self.signed(name, mode, step, everything)
+                    continue
                 # Các tín hiệu liền nhau dùng chung phần lớn đường giá nên số mẫu thật ít hơn.
                 real = len(part) * step / part[0]["hold"]
                 if real < 2 * ENOUGH:
@@ -297,6 +301,23 @@ class Journal:
                              f" {'phiếu đúng hướng' if strength else 'giá tăng'} -> {note}")
             lines.append(f"  {title}: đã ghi {len(have)}/{len(rows)}. " + ("; ".join(found) or "Chưa đủ mẫu"))
         return lines
+
+    def signed(self, name, mode, step, rows):
+        """So lúc yếu tố dương với lúc âm. Một bài thường ảnh hưởng mọi coin cùng lúc,
+        nên các coin trên cùng một nến chỉ tính là một mẫu."""
+        rates, counts = [], []
+        for side in (1, -1):
+            part = {(r["symbol"], r["candle"]): r for r in rows if r["mode"] == mode and r["resolved"] == 1
+                    and r[name] is not None and r[name] * side > 0}.values()
+            if not part:
+                return []
+            rates.append(sum(r["up"] for r in part) / len(part))
+            counts.append(len({r["candle"] for r in part}) * step / next(iter(part))["hold"])
+        if min(counts) < ENOUGH:
+            return []
+        margin = 1.96 * math.sqrt(sum(p * (1 - p) / n for p, n in zip(rates, counts)))
+        note = "đáng xem kỹ" if abs(rates[0] - rates[1]) > margin else "chưa thấy khác biệt"
+        return [f"{mode} tích cực {rates[0]:.0%} / tiêu cực {rates[1]:.0%} giá tăng -> {note}"]
 
     def export(self, text):
         """Gói toàn bộ số liệu thành một file zip để mở bằng Excel hoặc gửi đi phân tích."""

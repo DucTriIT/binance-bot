@@ -2,6 +2,7 @@
 .env
 .env.*
 posts.jsonl
+ai.jsonl
 trades.json
 trades.tmp
 journal.db*

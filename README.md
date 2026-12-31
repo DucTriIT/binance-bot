@@ -14,6 +14,12 @@ Each signal includes a button to open that coin's spot page on Binance. The bot 
 
 Your Telegram token is stored in `.env` — do not share this file with anyone.
 
+## AI Post Rating (Experimental)
+
+Double-click `setup-ai.bat` to sign in to Claude Code with a paid Claude plan. While `watch` runs, Claude labels each new influencer post as positive, negative, neutral or irrelevant. Usage counts toward your plan's limits.
+
+The label is only written to the journal as a trial factor. It never changes a signal. Claude runs with all tools off and never receives the bot's keys. If it fails, the bot carries on and retries every hour. To turn it off, set `"enabled": false` under `"ai"` in `config.json`.
+
 ## Manual Commands (Optional)
 
 ```text
@@ -22,5 +28,6 @@ python bot.py setup
 python bot.py watch
 python bot.py signal
 python bot.py posts
+python bot.py ai
 python bot.py compare
 python bot.py analyze

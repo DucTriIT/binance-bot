@@ -1,4 +1,4 @@
-"""Thu thập các yếu tố ĐANG THỬ: ADX, nến ngày, funding, open interest, khối lượng, hướng BTC.
+"""Thu thập các yếu tố ĐANG THỬ: ADX, nến ngày, funding, open interest, khối lượng, hướng BTC, AI chấm bài đăng.
 
 Chỉ ghi vào nhật ký để đánh giá sau. Không được dùng để ra tín hiệu.
 """
@@ -14,10 +14,13 @@ FIELDS = {"funding": "Funding rate", "oi_change": "Open interest đổi trong 24
           "long_short": "Tỷ lệ tài khoản Long/Short", "volume_ratio": "Khối lượng so với trung bình 20 nến",
           "taker_buy": "Tỷ lệ mua chủ động", "btc_change": "BTC đổi trong nến gần nhất",
           "btc_score": "Tổng phiếu kỹ thuật của BTC", "adx": "ADX (độ mạnh xu hướng)",
-          "daily_score": "Tổng phiếu trên nến ngày (cho futures)"}
+          "daily_score": "Tổng phiếu trên nến ngày (cho futures)",
+          "ai_mood": "AI chấm bài đăng 24 giờ qua"}
 # Các yếu tố đo độ mạnh, không có hướng: phải hỏi "phiếu kỹ thuật có đúng hơn không",
 # chứ không phải "giá có hay tăng hơn không".
 STRENGTH = {"adx", "volume_ratio", "oi_change"}
+# Các yếu tố có dấu và thường bằng 0 hoặc trống: so nhóm dương với nhóm âm, trên toàn bộ nhật ký.
+SIGNED = {"ai_mood"}
 
 
 def adx(h, l, c, n=14):

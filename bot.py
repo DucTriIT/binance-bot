@@ -4,6 +4,7 @@
   python bot.py demo      nhập API key tài khoản Demo (tiền ảo) để bật nút đặt lệnh
   python bot.py signal    KẾT LUẬN mua/bán/chờ cho hiện tại, kèm xác suất
   python bot.py posts     bài đăng gần đây của người ảnh hưởng và phản ứng giá
+  python bot.py ai        kiểm tra Claude Code dùng để chấm bài đăng (đang thử)
   python bot.py review    báo cáo đánh giá 30 ngày và xuất file số liệu
   python bot.py analyze   phân tích một lần
   python bot.py compare   so sánh 9 thuật toán trên nến ngày
@@ -21,6 +22,7 @@ from pathlib import Path
 
 import requests
 
+import ai
 from cycles import analyze
 from journal import Journal
 from market import FuturesData, candle_features
@@ -267,6 +269,7 @@ def influence(social, symbol):
 def run_posts(cfg, social=None):
     social = social or Social(cfg.get("social", {}), cfg["symbols"])
     social.poll()
+    judge = ai.Judge(cfg.get("ai", {}))
     groups, shown = {}, 0
     for p in sorted(social.posts.values(), key=lambda p: -p["ts"])[:200]:
         try:
@@ -275,7 +278,7 @@ def run_posts(cfg, social=None):
             print(f"Không lấy được giá: {type(e).__name__}")
             break
         if shown < 15:
-            print(f"[{p['symbols'][0]}]\n{describe(p, r)}")
+            print(f"[{p['symbols'][0]}]\n{describe(p, r)}\n    AI (đang thử): {judge.name(p)}")
             shown += 1
         if r and r["minutes"] >= 60:
             groups.setdefault(p["author"], []).append(r)
@@ -383,6 +386,7 @@ class Analyst:
     def __init__(self, cfg, social, desk=None):
         self.cfg, self.social, self.desk, self.cache = cfg, social, desk, {}
         self.market = FuturesData()
+        self.judge = ai.Judge(cfg.get("ai", {}))
         self.spot = {**SPOT, **cfg.get("signal", {})}
         self.futures = {**FUTURES, **cfg.get("futures", {})}
 
@@ -412,6 +416,7 @@ class Analyst:
             return
         values = {k: a["candle"][k] for k in ("adx", "volume_ratio", "taker_buy")}
         values.update(self.market.read(symbol))
+        values["ai_mood"] = self.judge.mood(self.social.recent(symbol))
         try:
             btc = self.base("BTCUSDT", mode)[0]
             values.update(btc_change=btc["candle"]["change"], btc_score=btc["score"])
@@ -506,6 +511,11 @@ def run_review(cfg):
     print(f"\nSố liệu chi tiết: {JOURNAL.export(text)}")
 
 
+def run_ai(cfg):
+    if not ai.check():
+        sys.exit(1)
+
+
 def run_signal(cfg):
     social = Social(cfg.get("social", {}), cfg["symbols"])
     social.poll()
@@ -530,6 +540,11 @@ class SignalWatch:
         self.current[symbol] = verdict
         self.sent[symbol, verdict] = now
         return old or ""
+
+    def active(self, symbol):
+        """Các tín hiệu đang có của coin, ví dụ "SPOT NGHIÊNG BÁN". Chuỗi rỗng nếu đều CHỜ."""
+        return ", ".join(f"{name.split()[1]} {verdict}" for name, verdict in self.current.items()
+                         if name.split()[0] == symbol and verdict != "CHỜ")
 
 
 class PriceWatch:
@@ -589,8 +604,10 @@ def watch(cfg):
         try:
             for row in get("/api/v3/ticker/price", symbols=query):
                 w.add(row["symbol"], time.time(), float(row["price"]))
-                for text in w.check(row["symbol"]):
-                    notify(text)
+                active = signals.active(row["symbol"])
+                if active:  # coin đang CHỜ thì không báo giá chạy
+                    for text in w.check(row["symbol"]):
+                        notify(f"{text}\nTín hiệu hiện tại: {active}")
         except requests.RequestException as e:
             print(f"Lỗi mạng, sẽ thử lại: {e}")
         for p in social.poll():
@@ -598,6 +615,7 @@ def watch(cfg):
                 notify(f"{p['author']} vừa đăng ({', '.join(p['symbols'])}):\n"
                        f"{short(p['text'], 400)}\n{p['url']}")
                 waiting.append(p)
+        analyst.judge.tick(list(social.posts.values()))
         for p in [p for p in waiting if time.time() - p["ts"] >= 960]:
             waiting.remove(p)
             try:
@@ -843,7 +861,7 @@ def load_env():
                 os.environ.setdefault(key.strip(), value.strip())
 
 
-COMMANDS = {"setup": run_setup, "demo": run_demo, "signal": run_signal, "review": run_review, "posts": run_posts, "analyze": run_analysis, "compare": run_compare, "watch": watch}
+COMMANDS = {"setup": run_setup, "demo": run_demo, "signal": run_signal, "ai": run_ai, "review": run_review, "posts": run_posts, "analyze": run_analysis, "compare": run_compare, "watch": watch}
 
 
 def main():
