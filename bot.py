@@ -11,7 +11,9 @@
 """
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 from collections import deque
 from getpass import getpass
@@ -85,6 +87,7 @@ def trade_link(symbol, mode):
 
 
 JOURNAL = None  # được mở trong main()
+OUTBOX = deque(maxlen=100)  # tin chưa gửi được, sẽ gửi lại theo đúng thứ tự
 
 
 def notify(text, keyboard=()):
@@ -97,13 +100,30 @@ def notify(text, keyboard=()):
         body = {"chat_id": chat, "text": text[:4000], "disable_web_page_preview": True}
         if keyboard:
             body["reply_markup"] = {"inline_keyboard": [row for row in keyboard if row]}
+        OUTBOX.append((time.time(), body))
+        flush_outbox()
+
+
+def flush_outbox():
+    """Gửi các tin đang chờ. Mất mạng thì giữ lại để thử lần sau."""
+    while OUTBOX:
+        created, body = OUTBOX[0]
+        late = time.time() - created
+        if late > 60 and not body["text"].startswith("(Gửi trễ"):
+            body["text"] = f"(Gửi trễ {late / 60:.0f} phút)\n{body['text']}"[:4096]
         try:
-            res = requests.post(f"https://api.telegram.org/bot{token}/sendMessage", json=body, timeout=10)
-            if not res.ok:
-                print(f"Telegram từ chối tin nhắn (mã {res.status_code})")
+            res = requests.post(f"https://api.telegram.org/bot{os.getenv('TELEGRAM_TOKEN')}/sendMessage",
+                                json=body, timeout=10)
         except requests.RequestException as e:
             # Không in nội dung lỗi vì URL chứa token.
-            print(f"Không gửi được Telegram: {type(e).__name__}")
+            print(f"Chưa gửi được Telegram ({type(e).__name__}), còn {len(OUTBOX)} tin, sẽ thử lại")
+            return
+        if res.status_code == 429 or res.status_code >= 500:
+            print(f"Telegram đang bận (mã {res.status_code}), sẽ thử lại")
+            return
+        if not res.ok:
+            print(f"Telegram từ chối tin nhắn (mã {res.status_code})")
+        OUTBOX.popleft()
 
 
 def notify_long(text):
@@ -152,6 +172,12 @@ def run_analysis(cfg):
         try:
             closes = [p for _, p in closed_candles(s, c["interval"], c["candles"])]
             a = analyze(closes, c["horizon"], c["train"], c["touch_pct"])
+            if os.getenv("BOT_BRIEF"):
+                hours = a["period"] * UNIT_HOURS[c["interval"][-1]] * int(c["interval"][:-1])
+                print(f"{s}: chu kỳ {hours:.0f} giờ (p {a['p_cycle']:.2f}), từng đoán đúng"
+                      f" {a['hits'] / a['tests']:.0%} -> "
+                      + (f"nghiêng {'TĂNG' if a['signal_up'] else 'GIẢM'}" if a["edge"] else "ngẫu nhiên"))
+                continue
             notify(report(s, a, c["interval"], c["horizon"], c["touch_pct"]))
         except (requests.RequestException, ValueError) as e:
             print(f"{s}: không phân tích được: {e}")
@@ -169,9 +195,18 @@ def run_compare(cfg):
             print(f"{s}: không so sánh được: {e}")
             continue
         tested += 1
+        h = res["hold"]
+        if os.getenv("BOT_BRIEF"):
+            top = min(res["rows"], key=lambda r: r["p"])
+            for r in res["rows"]:
+                passed[r["name"]] = passed.get(r["name"], 0) + r["pass"]
+            print(f"\n{s}, lãi/năm và mức sụt lớn nhất sau phí:\n"
+                  f"  Mua rồi giữ: {h['cagr']:+.0%}, sụt {h['maxdd']:.0%}\n"
+                  f"  Tốt nhất là {top['name']}: {top['cagr']:+.0%}, sụt {top['maxdd']:.0%},"
+                  f" p {top['p']:.2f} {'ĐẠT' if top['pass'] else 'chưa đạt'}")
+            continue
         print(f"\n{s}: {res['days']} ngày, đã trừ {c['cost_percent']:g}% mỗi lần mua hoặc bán")
         print(f"{'Thuật toán':<20}{'Lãi/năm':>9}{'Sụt max':>9}{'Lệnh':>6}{'Giữ':>6}{'p':>7}  Hiện tại")
-        h = res["hold"]
         print(f"{'Mua rồi giữ':<20}{h['cagr']:>9.0%}{h['maxdd']:>9.0%}{1:>6}{1:>6.0%}{'-':>7}")
         for r in sorted(res["rows"], key=lambda r: r["p"]):
             passed[r["name"]] = passed.get(r["name"], 0) + r["pass"]
@@ -520,7 +555,8 @@ def watch(cfg):
         for ts, price in closed_candles(s, "1m", w.keep // 60 + 2):
             w.add(s, ts / 1000, price)
     notify("Bắt đầu theo dõi " + ", ".join(symbols))
-    signals, inbox = SignalWatch(), Inbox()
+    signals, inbox, job = SignalWatch(), Inbox(), Job()
+    set_menu()
     desk = make_desk(cfg)
     check_every = cfg.get("signal", {}).get("check_minutes", 5) * 60
     summary_every = cfg.get("signal", {}).get("summary_hours", 12) * 3600
@@ -581,16 +617,22 @@ def watch(cfg):
             next_summary = time.time() + summary_every
             notify("Bot vẫn đang chạy. Kết luận hiện tại:\n"
                    + "\n".join(f"  {s}: {v}" for s, v in signals.current.items()))
+        job.check()
+        flush_outbox()
         # Chờ tin nhắn trong lúc nghỉ, nên bấm nút là bot phản hồi gần như ngay.
         for kind, value in inbox.wait(cfg["poll_seconds"]):
             if kind == "tap":
                 desk.tap(value)
-            elif value.lower().split("@")[0] in ("/signal", "signal"):
+                continue
+            command = value.lower().split("@")[0].lstrip("/")
+            if command == "signal":
                 analyst.send_all(analyst.all())
-            elif value.lower().split("@")[0] in ("/report", "report"):
+            elif command == "report":
                 notify_long(JOURNAL.review(30, check_every / 60))
+            elif command in ("compare", "analyze", "posts"):
+                job.start(command)
             else:
-                notify("Nhắn /signal để xem kết luận ngay bây giờ, /report để xem đánh giá 30 ngày.")
+                notify("Các lệnh:\n" + "\n".join(f"/{k} - {v}" for k, v in MENU.items()))
 
 
 def make_desk(cfg):
@@ -610,11 +652,25 @@ def save_env(**values):
     os.environ.update(values)
 
 
+def ask_key(prompt, read):
+    """Hỏi lại đến khi nhận đủ 64 ký tự, vì Ctrl+V trong cửa sổ cmd có thể không dán được gì."""
+    while True:
+        # Ctrl+V ở ô nhập ẩn có thể chỉ gửi một ký tự điều khiển, nên bỏ mọi ký tự lạ.
+        value = "".join(ch for ch in read(prompt) if ch.isascii() and ch.isalnum())
+        if len(value) == 64:
+            print("   Đã nhận đủ 64 ký tự.")
+            return value
+        print(f"   Nhận được {len(value)} ký tự, cần 64. Bấm nút Copy trên Binance rồi dán lại"
+              " bằng CHUỘT PHẢI.")
+
+
 def run_demo(cfg):
     print("1. Đăng nhập Binance, mở https://demo.binance.com, vào API Management và tạo API key.\n"
           "   Chỉ dùng key của trang Demo. KHÔNG dán key tài khoản thật vào đây.")
-    key = input("2. Dán API key: ").strip()
-    secret = getpass("3. Dán Secret key (sẽ không hiện ra màn hình) rồi Enter: ").strip()
+    key = ask_key("2. Dán API key bằng chuột phải: ", input)
+    secret = ask_key("3. Dán Secret key bằng chuột phải (sẽ không hiện ra màn hình) rồi Enter: ", getpass)
+    if key == secret:
+        sys.exit("Bạn vừa dán cùng một key hai lần. Chạy lại và dán Secret key ở bước 3.")
     ok = []
     for name, market in (("Futures", Futures(key, secret, FUTURES)), ("Spot", Spot(key, secret, SPOT))):
         try:
@@ -657,6 +713,59 @@ def run_setup(cfg):
     save_env(TELEGRAM_TOKEN=token, TELEGRAM_CHAT_ID=str(chat["id"]))
     print(f"Đã kết nối với {chat.get('first_name', 'bạn')}. Token chỉ lưu trong file .env trên máy này.")
     notify("Bot giá đã kết nối. Từ giờ tin sẽ gửi về đây.")
+
+
+MENU = {"signal": "Kết luận hiện tại của tất cả các cặp", "report": "Đánh giá 30 ngày qua",
+        "compare": "So sánh 9 thuật toán trên lịch sử giá", "analyze": "Phân tích chu kỳ giá",
+        "posts": "Bài của người ảnh hưởng và phản ứng giá", "help": "Danh sách lệnh"}
+
+
+class Job:
+    """Chạy phân tích nặng trong tiến trình riêng, để bot vẫn theo dõi giá và nhận nút bấm."""
+
+    def __init__(self):
+        self.process = None
+
+    def start(self, name):
+        if self.process:
+            notify(f"Đang chạy /{self.name}, chờ xong rồi thử lại.")
+            return
+        self.name, self.began, self.out = name, time.time(), tempfile.TemporaryFile()
+        # Để trống thông tin Telegram, nên tiến trình con chỉ in ra và bot chính gửi kết quả.
+        env = {**os.environ, "BOT_BRIEF": "1", "TELEGRAM_TOKEN": "", "TELEGRAM_CHAT_ID": ""}
+        self.process = subprocess.Popen([sys.executable, str(HERE / "bot.py"), name], env=env,
+                                        stdin=subprocess.DEVNULL, stdout=self.out, stderr=subprocess.STDOUT)
+        notify(f"Đang chạy /{name}, có thể mất vài phút. Xong bot sẽ gửi kết quả.")
+
+    def check(self):
+        if self.process is None:
+            return
+        late = time.time() - self.began > 900
+        if self.process.poll() is None and not late:
+            return
+        if self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
+        self.out.seek(0)
+        text = self.out.read().decode("utf-8", "replace").replace("\r", "").strip()
+        self.out.close()
+        failed, self.process = late or self.process.returncode, None
+        if failed:
+            print(text)
+            notify(f"/{self.name} không chạy xong. Xem lỗi trong cửa sổ bot trên máy tính.")
+        else:
+            notify_long(f"KẾT QUẢ /{self.name}\n{text}")
+
+
+def set_menu():
+    """Hiện danh sách lệnh khi gõ / trong Telegram."""
+    if not os.getenv("TELEGRAM_TOKEN"):
+        return
+    try:
+        requests.post(f"https://api.telegram.org/bot{os.getenv('TELEGRAM_TOKEN')}/setMyCommands", timeout=10,
+                      json={"commands": [{"command": k, "description": v} for k, v in MENU.items()]})
+    except requests.RequestException as e:
+        print(f"Chưa đặt được danh sách lệnh Telegram: {type(e).__name__}")
 
 
 class Inbox:

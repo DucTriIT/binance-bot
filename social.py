@@ -21,7 +21,8 @@ DAY = 86400
 COINS = {
     "BTC": r"bitcoin|btc", "ETH": r"ethereum|ether|eth", "BNB": r"bnb|binance coin",
     "SOL": r"solana|\$sol", "XRP": r"xrp|ripple", "DOGE": r"dogecoin|doge",
-    "ADA": r"cardano|\$ada",
+    "ADA": r"cardano|\$ada", "LINK": r"chainlink|\$link", "NEAR": r"near protocol|\$near",
+    "ZEC": r"zcash|zec",
 }
 # Tin tác động cả thị trường, không nhắc riêng coin nào.
 MARKET = (r"crypto\w*|stablecoins?|digital assets?|tariffs?|federal reserve|interest rates?"
