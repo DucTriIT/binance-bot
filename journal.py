@@ -13,6 +13,8 @@ import time
 import zipfile
 from pathlib import Path
 
+from market import FIELDS
+
 HERE = Path(__file__).parent
 STORE = HERE / "journal.db"
 ENOUGH = 30  # số mẫu độc lập tối thiểu trước khi rút ra kết luận
@@ -29,6 +31,9 @@ CREATE TABLE IF NOT EXISTS orders(
   id TEXT PRIMARY KEY, signal INTEGER, mode TEXT, symbol TEXT, side TEXT, opened REAL, closed REAL,
   signal_price REAL, entry REAL, stop REAL, target REAL, qty TEXT, value REAL, leverage INTEGER,
   balance REAL, risk_usdt REAL, pnl REAL, why TEXT, version TEXT);
+CREATE TABLE IF NOT EXISTS features(
+  signal INTEGER PRIMARY KEY, funding REAL, oi_change REAL, long_short REAL,
+  volume_ratio REAL, taker_buy REAL, btc_change REAL, btc_score REAL);
 CREATE TABLE IF NOT EXISTS events(ts REAL, kind TEXT, text TEXT);
 CREATE TABLE IF NOT EXISTS versions(version TEXT PRIMARY KEY, first_seen REAL, config TEXT);
 """
@@ -119,6 +124,14 @@ class Journal:
                           " AND version=?", (v["symbol"], v["mode"], v["candle"], v["verdict"], self.version))
         return found[0]["id"] if found else None
 
+    def has_features(self, signal):
+        return bool(self.rows("SELECT 1 FROM features WHERE signal=?", (signal,)))
+
+    def features(self, signal, values):
+        cols = [c for c in FIELDS if c in values]
+        self.run(f"INSERT OR IGNORE INTO features({','.join(['signal', *cols])})"
+                 f" VALUES({','.join('?' * (len(cols) + 1))})", (signal, *(values[c] for c in cols)))
+
     def opened(self, trade):
         cols = ("id", "signal", "mode", "symbol", "side", "opened", "signal_price", "entry", "stop",
                 "target", "qty", "value", "leverage", "balance", "risk_usdt")
@@ -165,7 +178,7 @@ class Journal:
                 lines.append(f"Chưa có tín hiệu nào hết tầm nhìn ({waiting} đang chờ)")
                 continue
             lines += self.quality(rows) + self.results(rows)
-        lines += self.demo(since) + self.rules(done)
+        lines += self.demo(since) + self.rules(done) + self.trials(since)
         return "\n".join(lines)
 
     def quality(self, rows):
@@ -238,12 +251,40 @@ class Journal:
             lines.append(f"  {mode} {rule}: {sum(hits) / len(hits):.0%} ({len(hits)} lần)")
         return lines
 
+    def trials(self, since):
+        """Yếu tố đang thử: khi giá trị cao và khi thấp, tỷ lệ tăng giá có khác nhau không."""
+        rows = self.rows("SELECT f.*, s.mode, s.symbol, s.candle, s.up, s.resolved, s.hold FROM features f"
+                         " JOIN signals s ON s.id=f.signal WHERE s.ts>=?", (since,))
+        if not rows:
+            return []
+        lines = ["\n== YẾU TỐ ĐANG THỬ (chỉ ghi lại, chưa dùng ra tín hiệu) =="]
+        for name, title in FIELDS.items():
+            have = [r for r in rows if r[name] is not None]
+            found = []
+            for mode, step in (("FUTURES", 4 * 3600), ("SPOT", 86400)):
+                part = list({(r["symbol"], r["candle"]): r for r in have
+                             if r["mode"] == mode and r["resolved"] == 1}.values())
+                if not part:
+                    continue
+                # Các tín hiệu liền nhau dùng chung phần lớn đường giá nên số mẫu thật ít hơn.
+                real = len(part) * step / part[0]["hold"]
+                if real < 2 * ENOUGH:
+                    continue
+                part.sort(key=lambda r: r[name])
+                half = len(part) // 2
+                low, high = (sum(r["up"] for r in x) / len(x) for x in (part[:half], part[half:]))
+                margin = 1.96 * math.sqrt((low * (1 - low) + high * (1 - high)) / (real / 2))
+                note = "đáng xem kỹ" if abs(high - low) > margin else "chưa thấy khác biệt"
+                found.append(f"{mode} cao {high:.0%} / thấp {low:.0%} tăng giá -> {note}")
+            lines.append(f"  {title}: đã ghi {len(have)}/{len(rows)}. " + ("; ".join(found) or "Chưa đủ mẫu"))
+        return lines
+
     def export(self, text):
         """Gói toàn bộ số liệu thành một file zip để mở bằng Excel hoặc gửi đi phân tích."""
         path = HERE / f"review-{time.strftime('%Y-%m-%d')}.zip"
         with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
             z.writestr("report.txt", text.encode("utf-8-sig"))
-            for table in ("signals", "orders", "events", "versions"):
+            for table in ("signals", "features", "orders", "events", "versions"):
                 cur = self.db.execute(f"SELECT * FROM {table}")
                 out = io.StringIO()
                 w = csv.writer(out, lineterminator="\n")

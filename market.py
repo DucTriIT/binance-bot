@@ -1,0 +1,57 @@
+"""Thu thập các yếu tố ĐANG THỬ: funding, open interest, khối lượng, hướng BTC.
+
+Chỉ ghi vào nhật ký để đánh giá sau. Không được dùng để ra tín hiệu.
+"""
+import time
+
+import requests
+
+URL = "https://fapi.binance.com"  # dữ liệu công khai của sàn thật, không cần API key
+FIELDS = {"funding": "Funding rate", "oi_change": "Open interest đổi trong 24 giờ",
+          "long_short": "Tỷ lệ tài khoản Long/Short", "volume_ratio": "Khối lượng so với trung bình 20 nến",
+          "taker_buy": "Tỷ lệ mua chủ động", "btc_change": "BTC đổi trong nến gần nhất",
+          "btc_score": "Tổng phiếu kỹ thuật của BTC"}
+
+
+def candle_features(k):
+    """Từ nến đã có sẵn: khối lượng nến cuối so với 20 nến trước, và tỷ lệ mua chủ động."""
+    volume = [float(row[5]) for row in k[-21:]]
+    usual = sum(volume[:-1]) / max(len(volume) - 1, 1)
+    last = k[-1]
+    return {"volume_ratio": volume[-1] / usual if usual > 0 else None,
+            "taker_buy": float(last[9]) / volume[-1] if len(last) > 9 and volume[-1] > 0 else None,
+            "change": float(k[-1][4]) / float(k[-2][4]) - 1}
+
+
+class FuturesData:
+    def __init__(self):
+        self.cache, self.pause = {}, 0
+
+    def ask(self, path, **params):
+        res = requests.get(URL + path, params=params, timeout=8)
+        res.raise_for_status()
+        return res.json()
+
+    def read(self, symbol):
+        """Trả về các giá trị lấy được. Lỗi thì nghỉ một giờ để không làm chậm bot."""
+        kept = self.cache.get(symbol)
+        if kept and time.time() - kept[0] < 600:
+            return kept[1]
+        if time.time() < self.pause:
+            return {}
+        try:
+            funding = float(self.ask("/fapi/v1/premiumIndex", symbol=symbol)["lastFundingRate"])
+            oi = [float(r["sumOpenInterest"]) for r in
+                  self.ask("/futures/data/openInterestHist", symbol=symbol, period="4h", limit=7)]
+            ratio = self.ask("/futures/data/globalLongShortAccountRatio", symbol=symbol, period="4h", limit=1)
+            data = {"funding": funding,
+                    "oi_change": oi[-1] / oi[0] - 1 if len(oi) == 7 and oi[0] > 0 else None,
+                    "long_short": float(ratio[-1]["longShortRatio"]) if ratio else None}
+        except (requests.RequestException, ValueError, KeyError, TypeError) as e:
+            self.pause = time.time() + 3600
+            code = getattr(getattr(e, "response", None), "status_code", None)
+            reason = "bị chặn ở khu vực này" if code in (403, 451) else f"lỗi {code or type(e).__name__}"
+            print(f"Chưa lấy được funding/open interest ({reason}), thử lại sau 1 giờ. Tín hiệu không bị ảnh hưởng.")
+            return {}
+        self.cache[symbol] = (time.time(), data)
+        return data

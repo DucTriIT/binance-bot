@@ -23,6 +23,7 @@ import requests
 
 from cycles import analyze
 from journal import Journal
+from market import FuturesData, candle_features
 from signals import signal
 from social import Social, adjust, reaction
 from strategies import compare
@@ -380,6 +381,7 @@ class Analyst:
 
     def __init__(self, cfg, social, desk=None):
         self.cfg, self.social, self.desk, self.cache = cfg, social, desk, {}
+        self.market = FuturesData()
         self.spot = {**SPOT, **cfg.get("signal", {})}
         self.futures = {**FUTURES, **cfg.get("futures", {})}
 
@@ -396,11 +398,25 @@ class Analyst:
         a = signal(*[[float(row[i]) for row in k] for i in (2, 3, 4)], horizons=c["horizons"],
                    main=main, reward=c["reward_ratio"], cost=c["cost_percent"] / 100,
                    short=mode == "FUTURES")
+        a["candle"] = candle_features(k)
         closed = k[-1][6] / 1000
         hours = UNIT_HOURS[interval[-1]] * int(interval[:-1])
         kept = (a, closed, closed + hours * 3600 + 5, hours)
         self.cache[symbol, mode] = kept
         return kept
+
+    def record_features(self, number, symbol, mode, a):
+        """Ghi các yếu tố đang thử cho tín hiệu mới. Hỏng thì bỏ qua, không cản tín hiệu."""
+        if number is None or JOURNAL.has_features(number):
+            return
+        values = {k: a["candle"][k] for k in ("volume_ratio", "taker_buy")}
+        values.update(self.market.read(symbol))
+        try:
+            btc = self.base("BTCUSDT", mode)[0]
+            values.update(btc_change=btc["candle"]["change"], btc_score=btc["score"])
+        except (requests.RequestException, ValueError):
+            pass
+        JOURNAL.features(number, values)
 
     def evaluate(self, symbol, mode, events):
         a, closed, _, hours = self.base(symbol, mode)
@@ -429,6 +445,7 @@ class Analyst:
                 lo=m["lo"], hi=m["hi"], base=m["base"], proven=int(m["proven"]), score=a["score"],
                 votes=json.dumps(a["votes"], ensure_ascii=False), price=live, risk=plan.get("risk"),
                 reward=plan.get("reward"), ev=plan.get("ev"), cost=c["cost_percent"] / 100, hold=hold)
+            self.record_features(number, symbol, mode, a)
         order = None
         if action == "MUA" or (action == "BÁN" and short):
             order = {"mode": mode, "symbol": symbol, "side": word, "price": live,
