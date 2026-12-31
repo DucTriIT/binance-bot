@@ -8,6 +8,8 @@
     {"minutes": 1440, "percent": 7}
   ],
   "signal": {
+    "check_minutes": 5,
+    "summary_hours": 12,
     "capital_usdt": 1000,
     "risk_percent": 1,
     "max_position_percent": 25,
@@ -33,7 +35,6 @@
     "candles": 6000,
     "train": 500,
     "horizon": 24,
-    "touch_pct": 3,
-    "every_hours": 12
+    "touch_pct": 3
   }
 }

@@ -2,24 +2,29 @@
 
 Bot chỉ đọc giá công khai. Không cần API key Binance và không đặt lệnh.
 
-## Chạy
+## Chạy tự động (Windows)
 
-Cần Python 3.9 trở lên. Mở terminal trong folder này:
+1. Cài Python 3.9 trở lên, nhớ tick "Add python.exe to PATH".
+2. Bấm đúp `start.bat`. Lần đầu nó cài thư viện và hướng dẫn kết nối Telegram, sau đó tự theo dõi liên tục.
+3. Muốn bot tự chạy khi mở máy, bấm đúp `autostart.bat`. Bấm lần nữa để tắt.
+
+Bot kiểm tra tín hiệu mỗi 5 phút và chỉ nhắn khi kết luận đổi, ví dụ CHỜ -> MUA. Mỗi 12 giờ nó gửi một tin ngắn để bạn biết bot còn sống. Máy phải bật, không ngủ và có mạng. Chỉ mở một cửa sổ bot, nếu không tin sẽ bị gửi hai lần.
+
+Dưới mỗi tín hiệu có nút mở trang spot của coin đó trên Binance. Bot không tự đặt lệnh. Nhắn `/signal` cho bot để hỏi kết luận bất cứ lúc nào, bot trả lời trong khoảng 15-30 giây.
+
+Token Telegram nằm trong file `.env`, không gửi file này cho ai.
+
+## Lệnh gõ tay (không bắt buộc)
 
 ```
 python -m pip install -r requirements.txt
+python bot.py setup
+python bot.py watch
 python bot.py signal
 python bot.py posts
-python bot.py analyze
 python bot.py compare
-python bot.py watch
+python bot.py analyze
 ```
-
-`signal` cho một kết luận MUA / BÁN / CHỜ. `analyze` phân tích chu kỳ một lần. `compare` so sánh 9 thuật toán. `watch` theo dõi liên tục, bấm Ctrl+C để dừng. Máy phải bật và có mạng.
-
-## Nhận tin trên điện thoại qua Telegram
-
-Chạy `python bot.py setup` và làm theo 3 bước trên màn hình. Sau đó chạy `python bot.py watch`, mọi cảnh báo và kết luận sẽ gửi về Telegram. Token nằm trong file `.env`, không gửi file này cho ai.
 
 ## Chỉnh config.json
 
@@ -32,7 +37,6 @@ Chạy `python bot.py setup` và làm theo 3 bước trên màn hình. Sau đó 
 | `train` | Số nến dùng để tìm chu kỳ ở mỗi lần kiểm tra |
 | `horizon` | Dự báo bao nhiêu nến tới |
 | `touch_pct` | Mức % dùng để tính xác suất giá chạm tới |
-| `every_hours` | `watch` gửi lại kết luận sau mỗi bao nhiêu giờ, 0 là tắt |
 
 ## Cách đọc kết quả
 
@@ -49,7 +53,7 @@ Chạy `python bot.py setup` và làm theo 3 bước trên màn hình. Sau đó 
 - Kết luận dành cho **spot**, không phải futures. Nếu giá hiện tại đã đi quá 1/4 khoảng cắt lỗ so với giá đóng nến, bot chuyển MUA thành CHỜ.
 - **NGHIÊNG** nghĩa là cách đoán này chưa chứng minh được là tốt hơn mức nền trên dữ liệu quá khứ.
 - **Mức nền** là tỷ lệ tăng của mọi ngày, không xét phiếu. Xác suất gần mức nền nghĩa là các phiếu gần như không thêm thông tin.
-- Tín hiệu dùng nến ngày nên chỉ đổi tối đa một lần mỗi ngày.
+- Xác suất tính từ nến ngày nên chỉ đổi khi nến ngày đóng, lúc 7 giờ sáng Việt Nam. Trong ngày, kết luận vẫn có thể đổi nếu giá chạy xa hoặc có bài đăng gây biến động.
 
 - **Cắt lỗ** cách giá vào 2N (N là biên độ dao động trung bình 20 ngày, theo quy tắc Turtle). **Chốt lời** xa gấp 1,5 lần cắt lỗ.
 - **Kỳ vọng** tính từ các lần tương tự trong quá khứ, đã trừ phí. Nếu bằng 0 hoặc âm, bot chuyển MUA thành CHỜ.
@@ -59,6 +63,8 @@ Chạy `python bot.py setup` và làm theo 3 bước trên màn hình. Sau đó 
 
 | Mục | Ý nghĩa |
 |---|---|
+| `check_minutes` | Kiểm tra tín hiệu mỗi bao nhiêu phút |
+| `summary_hours` | Gửi tin tóm tắt mỗi bao nhiêu giờ, 0 là tắt |
 | `capital_usdt` | Tổng vốn của bạn |
 | `risk_percent` | % vốn chấp nhận mất mỗi lệnh |
 | `max_position_percent` | % vốn tối đa cho một coin |

@@ -5,7 +5,7 @@
   python bot.py posts     bài đăng gần đây của người ảnh hưởng và phản ứng giá
   python bot.py analyze   phân tích một lần
   python bot.py compare   so sánh 9 thuật toán trên nến ngày
-  python bot.py watch     theo dõi liên tục
+  python bot.py watch     tự động theo dõi, có tín hiệu mới là báo ngay
 """
 import json
 import os
@@ -60,14 +60,25 @@ def closed_candles(symbol, interval, count):
     return [(k[6], float(k[4])) for k in raw_candles(symbol, interval, count)]
 
 
-def notify(text):
+def trade_button(symbol):
+    """Nút Telegram mở trang giao dịch spot của coin trên Binance."""
+    quote = next((q for q in ("FDUSD", "USDT", "USDC") if symbol.endswith(q)), None)
+    if quote is None:
+        return {}
+    pair = f"{symbol[:-len(quote)]}_{quote}"
+    url = f"https://www.binance.com/en/trade/{pair}?type=spot"
+    return {"reply_markup": {"inline_keyboard": [[{"text": f"Mở {pair} trên Binance", "url": url}]]}}
+
+
+def notify(text, symbol=None):
     print(f"[{time.strftime('%d/%m %H:%M:%S')}] {text}\n", flush=True)
     token, chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if token and chat:
         try:
             res = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
                                 json={"chat_id": chat, "text": text[:4000],
-                                      "disable_web_page_preview": True}, timeout=10)
+                                      "disable_web_page_preview": True,
+                                      **(trade_button(symbol) if symbol else {})}, timeout=10)
             if not res.ok:
                 print(f"Telegram từ chối tin nhắn (mã {res.status_code})")
         except requests.RequestException as e:
@@ -262,31 +273,63 @@ def signal_report(symbol, a, closed_at, c, events, live):
     return "\n".join(lines)
 
 
-def run_signal(cfg, social=None):
+def evaluate(symbol, cfg, social):
+    """(kết luận ngắn, báo cáo đầy đủ) cho một coin tại thời điểm hiện tại."""
     c = {"horizons": [1, 7, 30], "main_days": 7, "capital_usdt": 1000, "risk_percent": 1,
          "max_position_percent": 25, "reward_ratio": 1.5, "cost_percent": 0.15,
          **cfg.get("signal", {})}
-    if social is None:
-        social = Social(cfg.get("social", {}), cfg["symbols"])
-        social.poll()
+    k = raw_candles(symbol, "1d", 5000)
+    a = signal(*[[float(row[i]) for row in k] for i in (2, 3, 4)],
+               horizons=c["horizons"], main=c["main_days"],
+               reward=c["reward_ratio"], cost=c["cost_percent"] / 100)
+    events = influence(social, symbol)
+    live = float(get("/api/v3/ticker/price", symbol=symbol)["price"])
+    action, why = adjust(a["action"], events, time.time())
+    late = too_late(a, live)
+    if late:
+        action, why = "CHỜ", late
+    if why:
+        a.update(action=action, why=f"kỹ thuật báo {a['action']} nhưng {why}")
+    closed_at = time.strftime("%H:%M %d/%m/%Y", time.localtime(k[-1][6] / 1000))
+    weak = a["action"] != "CHỜ" and not a["main"]["proven"]
+    verdict = ("NGHIÊNG " if weak else "") + a["action"]
+    return verdict, signal_report(symbol, a, closed_at, c, events, live)
+
+
+def evaluate_all(cfg, social):
+    results = {}
     for s in cfg["symbols"]:
         try:
-            k = raw_candles(s, "1d", 5000)
-            a = signal(*[[float(row[i]) for row in k] for i in (2, 3, 4)],
-                       horizons=c["horizons"], main=c["main_days"],
-                       reward=c["reward_ratio"], cost=c["cost_percent"] / 100)
-            events = influence(social, s)
-            live = float(get("/api/v3/ticker/price", symbol=s)["price"])
-            action, why = adjust(a["action"], events, time.time())
-            late = too_late(a, live)
-            if late:
-                action, why = "CHỜ", late
-            if why:
-                a.update(action=action, why=f"kỹ thuật báo {a['action']} nhưng {why}")
-            closed_at = time.strftime("%H:%M %d/%m/%Y", time.localtime(k[-1][6] / 1000))
-            notify(signal_report(s, a, closed_at, c, events, live))
+            results[s] = evaluate(s, cfg, social)
         except (requests.RequestException, ValueError) as e:
             print(f"{s}: không kết luận được: {e}")
+    return results
+
+
+def run_signal(cfg):
+    social = Social(cfg.get("social", {}), cfg["symbols"])
+    social.poll()
+    for s, (_, text) in evaluate_all(cfg, social).items():
+        notify(text, s)
+
+
+class SignalWatch:
+    """Chỉ báo khi kết luận đổi. Tránh báo lại cùng một lệnh khi giá dao động sát ngưỡng."""
+
+    def __init__(self, repeat_minutes=60):
+        self.repeat = repeat_minutes * 60
+        self.current, self.sent = {}, {}
+
+    def changed(self, symbol, verdict, now):
+        """Kết luận cũ nếu cần báo (chuỗi rỗng ở lần đầu), None nếu không cần."""
+        old = self.current.get(symbol)
+        if verdict == old:
+            return None
+        if verdict != "CHỜ" and now - self.sent.get((symbol, verdict), float("-inf")) < self.repeat:
+            return None  # giữ nguyên trạng thái cũ, sẽ xét lại ở lần kiểm tra sau
+        self.current[symbol] = verdict
+        self.sent[symbol, verdict] = now
+        return old or ""
 
 
 class PriceWatch:
@@ -332,8 +375,10 @@ def watch(cfg):
         for ts, price in closed_candles(s, "1m", w.keep // 60 + 2):
             w.add(s, ts / 1000, price)
     notify("Bắt đầu theo dõi " + ", ".join(symbols))
-    every = cfg["analysis"]["every_hours"] * 3600
-    next_run = time.time()
+    signals, inbox = SignalWatch(), Inbox()
+    check_every = cfg.get("signal", {}).get("check_minutes", 5) * 60
+    summary_every = cfg.get("signal", {}).get("summary_hours", 12) * 3600
+    next_check, next_summary = 0, time.time() + summary_every
     query = json.dumps(symbols, separators=(",", ":"))
     social, waiting = Social(cfg.get("social", {}), symbols), []
     while True:
@@ -356,9 +401,23 @@ def watch(cfg):
                        + describe(p, post_reaction(p["symbols"][0], p)))
             except requests.RequestException as e:
                 print(f"Không đo được phản ứng giá: {type(e).__name__}")
-        if every and time.time() >= next_run:
-            next_run = time.time() + every
-            run_signal(cfg, social)
+        for text in inbox.read():
+            if text.lower().split("@")[0] in ("/signal", "signal"):
+                for s, (_, answer) in evaluate_all(cfg, social).items():
+                    notify(answer, s)
+            else:
+                notify("Nhắn /signal để xem kết luận ngay bây giờ.")
+        if time.time() >= next_check:
+            next_check = time.time() + check_every
+            for s, (verdict, text) in evaluate_all(cfg, social).items():
+                old = signals.changed(s, verdict, time.time())
+                if old is not None:
+                    head = f"TÍN HIỆU ĐỔI: {old} -> {verdict}\n" if old else ""
+                    notify(head + text, s)
+        if summary_every and time.time() >= next_summary:
+            next_summary = time.time() + summary_every
+            notify("Bot vẫn đang chạy. Kết luận hiện tại:\n"
+                   + "\n".join(f"  {s}: {v}" for s, v in signals.current.items()))
         time.sleep(cfg["poll_seconds"])
 
 
@@ -392,6 +451,32 @@ def run_setup(cfg):
     os.environ.update(TELEGRAM_TOKEN=token, TELEGRAM_CHAT_ID=str(chat["id"]))
     print(f"Đã kết nối với {chat.get('first_name', 'bạn')}. Token chỉ lưu trong file .env trên máy này.")
     notify("Bot giá đã kết nối. Từ giờ tin sẽ gửi về đây.")
+
+
+class Inbox:
+    """Đọc lệnh bạn nhắn cho bot. Chỉ nhận từ đúng chat đã kết nối."""
+
+    def __init__(self):
+        self.token, self.chat = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+        self.offset = 0
+
+    def read(self):
+        if not (self.token and self.chat):
+            return []
+        try:
+            res = requests.get(f"https://api.telegram.org/bot{self.token}/getUpdates",
+                               params={"offset": self.offset, "timeout": 0}, timeout=10).json()
+        except requests.RequestException as e:
+            print(f"Không đọc được tin Telegram: {type(e).__name__}")
+            return []
+        texts = []
+        for u in res.get("result", []):
+            self.offset = u["update_id"] + 1
+            m = u.get("message", {})
+            if (str(m.get("chat", {}).get("id")) == self.chat and m.get("text")
+                    and time.time() - m.get("date", 0) < 120):  # bỏ tin cũ khi bot vừa mở lại
+                texts.append(m["text"].strip())
+        return texts
 
 
 def load_env():
